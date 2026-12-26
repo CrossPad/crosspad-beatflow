@@ -1,0 +1,4 @@
+/tests/build/
+/tests/ui/build/
+*.o
+.DS_Store
