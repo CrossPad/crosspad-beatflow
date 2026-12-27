@@ -705,8 +705,7 @@ void Worker::doBoot() {
          * opened by itself on every start after. */
         crosspad::getFileSystem().remove((root + "/.last").c_str());
         if (!last.empty() && crosspad::getFileSystem().exists(beatFile(folder + "/beat.json").c_str())) {
-            doOpen(folder);
-            return;
+            if (doOpen(folder)) return;
         }
     }
     doLoadKit(0);
@@ -1534,7 +1533,6 @@ bool Worker::doLoadInstrument(uint8_t track, int index, const char* note) {
 bool Worker::doLoadSample(const std::string& path, const Slices* cuts, ChopMode mode) {
     if (path.empty()) return false;
     setBusy("loading the sample");
-    dropSample();
     std::string why, wav = path, name = baseName(path);
     /* A Slicer kit: its loop, its cuts, and its PITCH as the loop's rate. */
     Slices kitCuts;
@@ -1559,8 +1557,23 @@ bool Worker::doLoadSample(const std::string& path, const Slices* cuts, ChopMode 
     }
     std::unique_ptr<WavFile> f(new WavFile());
     Slices first;
-    const bool ok = openWav(wav, *f, &why);
-    if (ok) {
+    bool ok = openWav(wav, *f, &why);
+#if !defined(ESP_PLATFORM)
+    if (ok && hostSampleLoadFails > 0) {
+        --hostSampleLoadFails;
+        ok = false;
+        why = "cannot open the file";
+    }
+#endif
+    /* One that cannot be read leaves the one that plays: gone, a beat's take
+     * would be gone from its folder with the next save. */
+    if (!ok) {
+        done("SLICER: " + why);
+        return false;
+    }
+    dropSample();
+    kept_.reset();
+    {
         f->frames = std::min(f->frames, kMaxSampleFrames);
         if (kitPitch) f->rate = (uint32_t)std::lround(f->rate * std::pow(2.0, kitPitch / 12.0));
         if (cuts && cuts->count && cuts->end && cuts->end <= f->frames && cuts->start[cuts->count - 1] < cuts->end) first = *cuts;
@@ -1573,23 +1586,16 @@ bool Worker::doLoadSample(const std::string& path, const Slices* cuts, ChopMode 
         if (!cuts) chopEqual(sampleFile_->frames, mode == ChopMode::Equal8 ? 8 : 16, first);
     }
     xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
-    view_.hasSample = ok;
+    view_.hasSample = true;
     view_.chopMode = mode;
-    if (ok) {
-        view_.slices = first;
-        view_.sampleFrames = sampleFile_->frames;
-        view_.sampleSeconds = (float)sampleFile_->frames / (float)sampleFile_->rate;
-        view_.sampleName = name;
-    } else {
-        view_.slices = Slices{};
-        view_.sampleFrames = 0;
-        view_.sampleSeconds = 0;
-        view_.sampleName.clear();
-    }
+    view_.slices = first;
+    view_.sampleFrames = sampleFile_->frames;
+    view_.sampleSeconds = (float)sampleFile_->frames / (float)sampleFile_->rate;
+    view_.sampleName = name;
     for (auto& l : view_.look) std::memset(l.wave, 0, sizeof l.wave);
     xSemaphoreGive((SemaphoreHandle_t)lock_);
-    sampleFrom_ = ok ? path : std::string();
-    if (ok) {
+    sampleFrom_ = path;
+    {
         publishSlices();        // plays from here on; its picture and AUTO's cuts take a read of all of it
         readPeaks(*sampleFile_, peaks_, 256);
         for (uint8_t q = 0; q < kSeqs; ++q) showWave(q, peaks_);
@@ -1599,8 +1605,8 @@ bool Worker::doLoadSample(const std::string& path, const Slices* cuts, ChopMode 
         xSemaphoreGive((SemaphoreHandle_t)lock_);
         if (!cuts && mode == ChopMode::Auto) publishSlices();
     }
-    done(ok ? "SLICER: " + name : "SLICER: " + why);
-    return ok;
+    done("SLICER: " + name);
+    return true;
 }
 
 /// The level of @p f, of its frames [start, end) when they are given, read through once; the busy line counts it.
@@ -2063,8 +2069,16 @@ void Worker::doEndTrial() {
 }
 
 /// A beat's sample from its folder, with its cuts, and what each sequence makes of it.
-void Worker::doReloadSample(const std::string& folder, const BeatMeta& meta) {
-    if (!doLoadSample(beatFile(folder + "/sample.wav"), &meta.slices, meta.chopMode)) return;
+bool Worker::doReloadSample(const std::string& folder, const BeatMeta& meta) {
+    if (!doLoadSample(beatFile(folder + "/sample.wav"), &meta.slices, meta.chopMode)) {
+        /* Not read this time, and the one of the beat before is not this
+         * beat's: none plays, and what the card has of it is kept for the
+         * next time -- the file, its cuts, its FX. */
+        doClearSample();
+        kept_.reset(new (std::nothrow) BeatMeta(meta));
+        keptWav_ = folder + "/sample.wav";
+        return false;
+    }
     bool changed = false, own = false;
     for (uint8_t s = 0; s < kSeqs; ++s) {
         if (!looks_[s]) continue;
@@ -2098,15 +2112,17 @@ void Worker::doReloadSample(const std::string& folder, const BeatMeta& meta) {
         changed = changed || snd.tone.any();
         own = own || looks_[s]->sliceTones.own;
     }
-    if (!changed && !own) return;
+    if (!changed && !own) return true;
     if (own) setBusy("FX on the slices");    // made again: a beat's folder has the sample's alone
     publishSlices();
     showTones();
     done("");
+    return true;
 }
 
 void Worker::doClearSample() {
     dropSample();
+    kept_.reset();
     sampleFrom_.clear();
     xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
     view_.hasSample = false;
@@ -2149,10 +2165,24 @@ void Worker::doSave(const BeatMeta& in, bool quiet) {
         meta.sound[s].tone = look(s).tone;
         meta.sound[s].sliceTones = look(s).sliceTones;
     }
-    meta.ownPads = view_.ownPads;
-    for (int p = 0; p < kPads; ++p) meta.padName[p] = view_.padName[p];
     const std::string root = beatsRoot();
     const std::string folder = root + "/" + beatFolderName(meta.name);
+    /* A sample the card has and the open could not read: written as it was
+     * opened, so the next open finds all of it. */
+    const bool kept = !sampleFile_ && kept_ && keptWav_ == folder + "/sample.wav";
+    if (kept) {
+        meta.hasSample = true;
+        meta.sampleFrom = kept_->sampleFrom;
+        meta.chopMode = kept_->chopMode;
+        meta.slices = kept_->slices;
+        for (uint8_t s = 0; s < kSeqs; ++s) {
+            meta.sound[s].tone = kept_->sound[s].tone;
+            meta.sound[s].sliceTones = kept_->sound[s].sliceTones;
+            std::copy_n(kept_->sound[s].slice, kPads, meta.sound[s].slice);
+        }
+    }
+    meta.ownPads = view_.ownPads;
+    for (int p = 0; p < kPads; ++p) meta.padName[p] = view_.padName[p];
     crosspad::IFileSystem& fs = crosspad::getFileSystem();
     fs.makeDir(root.c_str());
     fs.makeDir(folder.c_str());
@@ -2164,7 +2194,7 @@ void Worker::doSave(const BeatMeta& in, bool quiet) {
     }
     /* The sample only when it is not the one already there (an opened beat's). */
     const std::string wav = folder + "/sample.wav";
-    if (ok && meta.hasSample && sampleFrom_ != wav) ok = copyWav(*sampleFile_, 0, 0, 1.0f, sampleFile_->rate, (wav + ".part").c_str());
+    if (ok && sampleFile_ && sampleFrom_ != wav) ok = copyWav(*sampleFile_, 0, 0, 1.0f, sampleFile_->rate, (wav + ".part").c_str());
     /* Named by what they are made with, so one that plays is never written over. */
     auto eachToned = [&](auto&& job) {
         for (const auto& l : looks_)
@@ -2192,7 +2222,7 @@ void Worker::doSave(const BeatMeta& in, bool quiet) {
     }
     if (ok) {
         for (const char* n : {"/seq.bin", "/beat.json"}) ok = swapIn(folder + n) && ok;
-        if (meta.hasSample && sampleFrom_ != wav) {
+        if (sampleFile_ && sampleFrom_ != wav) {
             ok = swapIn(wav) && ok;
             if (ok) sampleFrom_ = wav;
         } else if (!meta.hasSample) {
@@ -2212,7 +2242,7 @@ void Worker::doSave(const BeatMeta& in, bool quiet) {
             return true;
         });
         for (const std::string& path : old)
-            if (ok) fs.remove(path.c_str());
+            if (ok && !kept) fs.remove(path.c_str());
         src_.forget(folder);
     }
     if (ok) {
@@ -2245,16 +2275,35 @@ void Worker::doSave(const BeatMeta& in, bool quiet) {
     over(ok);
 }
 
-void Worker::doOpen(const std::string& folder) {
+bool Worker::doOpen(const std::string& folder) {
     setBusy("opening the beat");
     std::string text, why;
     std::shared_ptr<BeatData> opened(new (std::nothrow) BeatData());
     BeatMeta meta;
-    if (!opened || !readText(beatFile(folder + "/beat.json"), text)) { done("cannot open the beat"); return; }
-    if (!parseBeatJson(text, *opened, meta, &why)) { done(why); return; }
-    if (std::FILE* f = std::fopen(beatFile(folder + "/seq.bin").c_str(), "rb")) {
-        if (!readSeqBin(f, *opened)) std::printf("[BeatFlow] %s/seq.bin: unreadable, events left out\n", folder.c_str());
-        std::fclose(f);
+    if (!opened || !readText(beatFile(folder + "/beat.json"), text)) { done("cannot open the beat"); return false; }
+    if (!parseBeatJson(text, *opened, meta, &why)) { done(why); return false; }
+    /* Its notes and its sample are read before anything of the beat that is
+     * open is touched: one opened without them would be saved without them,
+     * and the take would be gone from the card. Not read, it is not opened. */
+    crosspad::IFileSystem& card = crosspad::getFileSystem();
+    const std::string seqBin = beatFile(folder + "/seq.bin");
+    if (card.exists(seqBin.c_str())) {
+        std::FILE* f = std::fopen(seqBin.c_str(), "rb");
+        const bool read = f && readSeqBin(f, *opened);
+        if (f) std::fclose(f);
+        if (!read) { done("not opened: seq.bin cannot be read"); return false; }
+    }
+    const std::string sampleWav = beatFile(folder + "/sample.wav");
+    const bool sampleThere = meta.hasSample && card.exists(sampleWav.c_str());
+    if (sampleThere) {
+        std::unique_ptr<WavFile> probe(new (std::nothrow) WavFile());
+        if (!probe || !openWav(sampleWav, *probe, &why)) {
+            uint8_t byte;
+            const bool reads = readFileAt(sampleWav.c_str(), 0, &byte, 1) == 1;
+            std::printf("[BeatFlow] %s: %s\n", sampleWav.c_str(), probe ? why.c_str() : "not enough memory");
+            done(reads ? "not opened: sample.wav is not a 16 or 24 bit WAV" : "not opened: sample.wav cannot be read");   // one line of the screen
+            return false;
+        }
     }
     auto find = [](const SharedList& list, const std::string& path) {
         for (size_t i = 0; i < list.size(); ++i)
@@ -2286,12 +2335,13 @@ void Worker::doOpen(const std::string& folder) {
     if (bass >= 0 && bass != view_.bass) doLoadInstrument(kBass, bass);
     if (pitch >= 0 && pitch != view_.pitch) doLoadInstrument(kPitch, pitch);
     /* What the card no longer has gets a sound all the same, and is said. */
-    const bool missing = kit < 0 || bass < 0 || (pitch < 0 && !meta.pitch.empty());
+    const bool missing = kit < 0 || bass < 0 || (pitch < 0 && !meta.pitch.empty()) || (meta.hasSample && !sampleThere);
     if (view_.kit < 0) doLoadKit(0);
     if (view_.bass < 0) doLoadInstrument(kBass, 0);
     if (view_.pitch < 0) doLoadInstrument(kPitch, 0);
-    if (meta.hasSample) doReloadSample(folder, meta);
-    else doClearSample();
+    std::string lost;
+    if (!sampleThere) doClearSample();
+    else if (!doReloadSample(folder, meta)) lost = ": sample not read, kept on the card";
     if (view_.hasSample && !meta.sampleFrom.empty()) {   // its own name, not sample.wav's (0.1 wrote a path)
         xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
         view_.sampleName = meta.sampleFrom.find('/') == std::string::npos ? meta.sampleFrom : baseName(meta.sampleFrom);
@@ -2307,7 +2357,8 @@ void Worker::doOpen(const std::string& folder) {
     view_.folder = folder;
     ++view_.openedRev;
     xSemaphoreGive((SemaphoreHandle_t)lock_);
-    done("opened " + meta.name + (missing ? " (some sounds are not on the card)" : ""));
+    done(!lost.empty() ? meta.name + lost : "opened " + meta.name + (missing ? " (some sounds are not on the card)" : ""));
+    return true;
 }
 
 /// Every sequence's mix, for a render of its own.

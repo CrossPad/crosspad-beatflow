@@ -1752,6 +1752,93 @@ int main(int argc, char** argv) {
         r.run(1200);                               // adopted as saved
     }
 
+    // A beat whose notes or sample cannot be read is not opened, and says why: opened
+    // without them it would be saved without them, and a take is not made twice.
+    {
+        const std::string good = u.view.folder, name = u.meta.name;
+        const uint16_t notes = events(kDrums);
+        const int cuts = sliceCount();
+        const Tone tone = lookOn().tone;
+        CHECK(fsys::exists(good + "/sample.wav") && notes && cuts);
+        auto copyAs = [&](const char* as) {
+            const std::string to = (sd / "BEATS" / as).string();
+            fsys::copy(good, to);
+            std::ifstream in(to + "/beat.json");
+            std::string js((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const std::string was = "\"name\": \"" + name + "\"";
+            CHECK(js.find(was) != std::string::npos);
+            js.replace(js.find(was), was.size(), std::string("\"name\": \"") + as + "\"");
+            text(to + "/beat.json", js);
+            return to;
+        };
+        auto changedAndSaved = [&] {
+            u.meta.level[kBass] = (uint8_t)(u.meta.level[kBass] == 50 ? 60 : 50);
+            saveBeat(false);
+            r.idle();
+        };
+        // sample.wav written again by a computer as 32-bit float.
+        const std::string odd = copyAs("FLOAT");
+        {
+            uint8_t h[44];
+            wavHeader(h, 1, 44100, 2000);
+            h[20] = 3;
+            h[34] = 32;
+            std::ofstream f(odd + "/sample.wav", std::ios::binary);
+            f.write((const char*)h, sizeof h);
+            f << std::string(4000, '\0');
+        }
+        const auto size = fsys::file_size(odd + "/sample.wav");
+        s_worker->openBeat(odd);
+        r.idle();
+        r.run(100);
+        CHECK(u.view.folder == good && u.meta.name == name);
+        CHECK(u.toast == "not opened: sample.wav is not a 16 or 24 bit WAV" && textW(u.toast, kSmall) <= kW - 16);
+        r.shot(shots, "24_open_refused");
+        CHECK(u.view.hasSample && sliceCount() == cuts && events(kDrums) == notes);   // the beat that was open is as it was
+        changedAndSaved();
+        CHECK(fsys::exists(odd + "/sample.wav") && fsys::file_size(odd + "/sample.wav") == size);
+        CHECK(fsys::exists(good + "/sample.wav"));
+        r.run(3000);
+        // seq.bin cut short.
+        const std::string cut = copyAs("CUT");
+        fsys::resize_file(cut + "/seq.bin", 9);
+        s_worker->openBeat(cut);
+        r.idle();
+        r.run(100);
+        CHECK(u.view.folder == good && u.meta.name == name && events(kDrums) == notes);
+        CHECK(u.toast == "not opened: seq.bin cannot be read");
+        changedAndSaved();
+        CHECK(fsys::file_size(cut + "/seq.bin") == 9);
+        r.run(3000);
+        // The card fails once the beat is half open: it opens without its sample, says so,
+        // and a save leaves the sample, its cuts and its FX for the next time.
+        const std::string flaky = copyAs("FLAKY");
+        const size_t fx = fxFiles(flaky).size();
+        hostSampleLoadFails = 1;
+        s_worker->openBeat(flaky);
+        r.idle();
+        r.run(300);
+        CHECK(hostSampleLoadFails == 0);
+        CHECK(u.view.folder == flaky && !u.view.hasSample);
+        CHECK(u.toast == "FLAKY: sample not read, kept on the card" && textW(u.toast, kSmall) <= kW - 16);
+        r.shot(shots, "25_open_sample_kept");
+        changedAndSaved();
+        CHECK(u.view.saveOk && fsys::exists(flaky + "/sample.wav") && fxFiles(flaky).size() == fx);
+        s_worker->openBeat(flaky);
+        r.idle();
+        r.run(300);
+        CHECK(u.view.hasSample && sliceCount() == cuts && lookOn().tone == tone && events(kDrums) == notes);
+        // Cleared by hand it does go.
+        s_worker->clearSample();
+        r.idle();
+        changedAndSaved();
+        CHECK(!fsys::exists(flaky + "/sample.wav"));
+        s_worker->openBeat(good);
+        r.idle();
+        r.run(1200);
+        CHECK(u.view.folder == good && u.view.hasSample);
+    }
+
     // The card refuses: said, and asking again goes on.
     fsys::remove_all(sd / "BEATS");
     text(sd / "BEATS", "not a folder");

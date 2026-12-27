@@ -56,6 +56,7 @@ private:
 
 #if !defined(ESP_PLATFORM)
 inline uint32_t hostPsramFree = 8u * 1024 * 1024;   ///< a test's PSRAM: what is said to be free
+inline int hostSampleLoadFails = 0;                 ///< a test's card: this many loads of SLICER's sample fail
 #endif
 
 class Worker {
@@ -209,7 +210,7 @@ private:
     void cleanEdits();
     void doClearSample();
     void doSave(const BeatMeta& meta, bool quiet);
-    void doOpen(const std::string& folder);
+    bool doOpen(const std::string& folder);
     void doExport(const BeatMeta& meta, uint8_t seq);
     void doFreeze(const BeatMeta& meta, uint8_t track, uint8_t seq);
     void doRelease();
@@ -342,7 +343,9 @@ private:
     void holdNear(uint32_t first, uint32_t end);
     void dropNear();
     bool trying_ = false;                    ///< the render under way is a trial's
-    void doReloadSample(const std::string& folder, const BeatMeta& meta);
+    bool doReloadSample(const std::string& folder, const BeatMeta& meta);
+    std::unique_ptr<BeatMeta> kept_;         ///< a beat as opened, whose sample.wav the card has and the open could not read
+    std::string keptWav_;                    ///< that file: a save leaves it, its cuts and its FX as they are
     std::string padFrom_[kPads];             ///< an own pad's file, once it is in the beat's folder
     std::unique_ptr<WavFile> sampleFile_;    ///< SLICER's; a Slicer kit's PITCH is in its rate
     Peaks     peaks_;
