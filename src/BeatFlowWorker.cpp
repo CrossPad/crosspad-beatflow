@@ -1583,6 +1583,7 @@ bool Worker::doLoadSample(const std::string& path, const Slices* cuts, ChopMode 
     }
     dropSample();
     kept_.reset();
+    keptWav_.clear();
     {
         f->frames = std::min(f->frames, kMaxSampleFrames);
         if (kitPitch) f->rate = (uint32_t)std::lround(f->rate * std::pow(2.0, kitPitch / 12.0));
@@ -2133,6 +2134,7 @@ bool Worker::doReloadSample(const std::string& folder, const BeatMeta& meta) {
 void Worker::doClearSample() {
     dropSample();
     kept_.reset();
+    keptWav_.clear();
     sampleFrom_.clear();
     xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
     view_.hasSample = false;
@@ -2195,7 +2197,12 @@ void Worker::doSave(const BeatMeta& in, bool quiet) {
     const std::string folder = root + "/" + beatFolderName(meta.name);
     /* A sample the card has and the open could not read: written as it was
      * opened, so the next open finds all of it. */
-    const bool kept = !sampleFile_ && kept_ && keptWav_ == folder + "/sample.wav";
+    const bool kept = !sampleFile_ && keptWav_ == folder + "/sample.wav";
+    if (kept && !kept_) {       // no memory for its cuts and FX: they are on the card alone
+        done("could not save: not enough memory");
+        over(false);
+        return;
+    }
     if (kept) {
         meta.hasSample = true;
         meta.sampleFrom = kept_->sampleFrom;
@@ -2214,7 +2221,13 @@ void Worker::doSave(const BeatMeta& in, bool quiet) {
     fs.makeDir(folder.c_str());
     /* A new beat's name was free in the list. A list the card did not give
      * whole says so of a beat that is there: that one is not written over. */
-    if (folder != view_.folder && lookFor(beatFile(folder + "/beat.json")) == crosspad::FsStat::Found) {
+    const crosspad::FsStat there = folder == view_.folder ? crosspad::FsStat::Missing : lookFor(beatFile(folder + "/beat.json"));
+    if (there == crosspad::FsStat::Failed) {
+        done("could not save, check the card");
+        over(false);
+        return;
+    }
+    if (there == crosspad::FsStat::Found) {
         listBeat(folder);
         done(beatFolderName(meta.name) + " is on the card: taking the next name");
         over(false);

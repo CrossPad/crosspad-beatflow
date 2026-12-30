@@ -16,7 +16,15 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <new>
 #include <unistd.h>
+
+/// No memory for an object of this size, where the code can go on without it.
+static size_t g_noMemoryFor = 0;
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+    if (g_noMemoryFor && n == g_noMemoryFor) return nullptr;
+    try { return ::operator new(n); } catch (...) { return nullptr; }
+}
 
 namespace fsys = std::filesystem;
 
@@ -1842,6 +1850,24 @@ int main(int argc, char** argv) {
         r.idle();
         r.run(300);
         CHECK(u.view.hasSample && sliceCount() == cuts && lookOn().tone == tone && events(kDrums) == notes);
+        // No memory either to keep its cuts and FX: the card has the only ones, and nothing is saved over them.
+        r.run(3000);
+        const std::string flakyJson = [&] { std::ifstream in(flaky + "/beat.json"); return std::string(std::istreambuf_iterator<char>(in), {}); }();
+        hostSampleLoadFails = 1;
+        g_noMemoryFor = sizeof(BeatMeta);
+        s_worker->openBeat(flaky);
+        r.idle();
+        r.run(300);
+        g_noMemoryFor = 0;
+        CHECK(u.view.folder == flaky && !u.view.hasSample);
+        changedAndSaved();
+        CHECK(!u.view.saveOk && fsys::exists(flaky + "/sample.wav") && fxFiles(flaky).size() == fx);
+        CHECK([&] { std::ifstream in(flaky + "/beat.json"); return std::string(std::istreambuf_iterator<char>(in), {}); }() == flakyJson);
+        r.run(3000);
+        s_worker->openBeat(flaky);
+        r.idle();
+        r.run(300);
+        CHECK(u.view.hasSample && sliceCount() == cuts && lookOn().tone == tone);
         // Cleared by hand it does go.
         s_worker->clearSample();
         r.idle();
