@@ -9,12 +9,22 @@
 #include "gui_test_platform.h"
 #include "lvgl_headless.h"
 
+#include <crosspad/platform/PosixFileSystem.hpp>
 #include <crosspad/kit/KitPathUtils.hpp>
 #include <crosspad/kit/PortableKitLoader.hpp>
 
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <new>
+#include <unistd.h>
+
+/// No memory for an object of this size, where the code can go on without it.
+static size_t g_noMemoryFor = 0;
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept {
+    if (g_noMemoryFor && n == g_noMemoryFor) return nullptr;
+    try { return ::operator new(n); } catch (...) { return nullptr; }
+}
 
 namespace fsys = std::filesystem;
 
@@ -114,6 +124,17 @@ void kit(const fsys::path& dir, const char* name, const char* extra, bool slice)
 
 lv_point_t g_finger;
 bool g_down = false;
+
+/// The host's card, one that fails on the files whose path has @p bad in it: there, and not to be looked at.
+struct FailingCard : crosspad::PosixFileSystem {
+    std::string bad;
+    bool fails(const char* path) const { return !bad.empty() && std::strstr(path, bad.c_str()); }
+    crosspad::FsStat stat(const char* path, crosspad::FileStat* out) override {
+        return fails(path) ? crosspad::FsStat::Failed : crosspad::PosixFileSystem::stat(path, out);
+    }
+    int openRead(const char* path) override { return fails(path) ? -1 : crosspad::PosixFileSystem::openRead(path); }
+};
+FailingCard g_card;
 
 struct Rig {
     guitest::GuiFixture f;
@@ -219,7 +240,7 @@ uint16_t events(uint8_t track) {
 
 int main(int argc, char** argv) {
     const char* shots = argc > 1 ? argv[1] : nullptr;
-    const fsys::path sd = fsys::temp_directory_path() / "beatflow_ui_sd";
+    const fsys::path sd = fsys::temp_directory_path() / ("beatflow_ui_sd_" + std::to_string(getpid()));   // two runs side by side
     fsys::remove_all(sd);
     kit(sd / "crosspad/drums/NY_GRIT", "NY GRIT", "\"category\":\"drums\",", false);
     kit(sd / "crosspad/kits/POP_PERF", "POP PERF", "", false);
@@ -239,6 +260,7 @@ int main(int argc, char** argv) {
     crosspad::PortableKitLoader kits(sd.string());
     auto& svc = crosspad::getPlatformServices();
     svc.kitManager = &kits;
+    svc.setFileSystem(&g_card);
     svc.setAudioModule(&g_audio);
     svc.sampleTools = &g_tools;
     svc.inputGain = &g_gain;
@@ -1752,6 +1774,173 @@ int main(int argc, char** argv) {
         r.run(1200);                               // adopted as saved
     }
 
+    // A beat whose notes or sample cannot be read is not opened, and says why: opened
+    // without them it would be saved without them, and a take is not made twice.
+    {
+        const std::string good = u.view.folder, name = u.meta.name;
+        const uint16_t notes = events(kDrums);
+        const int cuts = sliceCount();
+        const Tone tone = lookOn().tone;
+        CHECK(fsys::exists(good + "/sample.wav") && notes && cuts);
+        auto copyAs = [&](const char* as) {
+            const std::string to = (sd / "BEATS" / as).string();
+            fsys::copy(good, to);
+            std::ifstream in(to + "/beat.json");
+            std::string js((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            const std::string was = "\"name\": \"" + name + "\"";
+            CHECK(js.find(was) != std::string::npos);
+            js.replace(js.find(was), was.size(), std::string("\"name\": \"") + as + "\"");
+            text(to + "/beat.json", js);
+            return to;
+        };
+        auto changedAndSaved = [&] {
+            u.meta.level[kBass] = (uint8_t)(u.meta.level[kBass] == 50 ? 60 : 50);
+            saveBeat(false);
+            r.idle();
+        };
+        // sample.wav written again by a computer as 32-bit float.
+        const std::string odd = copyAs("FLOAT");
+        {
+            uint8_t h[44];
+            wavHeader(h, 1, 44100, 2000);
+            h[20] = 3;
+            h[34] = 32;
+            std::ofstream f(odd + "/sample.wav", std::ios::binary);
+            f.write((const char*)h, sizeof h);
+            f << std::string(4000, '\0');
+        }
+        const auto size = fsys::file_size(odd + "/sample.wav");
+        s_worker->openBeat(odd);
+        r.idle();
+        r.run(100);
+        CHECK(u.view.folder == good && u.meta.name == name);
+        CHECK(u.toast == "not opened: sample.wav is not a 16 or 24 bit WAV" && textW(u.toast, kSmall) <= kW - 16);
+        r.shot(shots, "24_open_refused");
+        CHECK(u.view.hasSample && sliceCount() == cuts && events(kDrums) == notes);   // the beat that was open is as it was
+        changedAndSaved();
+        CHECK(fsys::exists(odd + "/sample.wav") && fsys::file_size(odd + "/sample.wav") == size);
+        CHECK(fsys::exists(good + "/sample.wav"));
+        r.run(3000);
+        // seq.bin cut short.
+        const std::string cut = copyAs("CUT");
+        fsys::resize_file(cut + "/seq.bin", 9);
+        s_worker->openBeat(cut);
+        r.idle();
+        r.run(100);
+        CHECK(u.view.folder == good && u.meta.name == name && events(kDrums) == notes);
+        CHECK(u.toast == "not opened: seq.bin cannot be read");
+        changedAndSaved();
+        CHECK(fsys::file_size(cut + "/seq.bin") == 9);
+        r.run(3000);
+        // The card fails once the beat is half open: it opens without its sample, says so,
+        // and a save leaves the sample, its cuts and its FX for the next time.
+        const std::string flaky = copyAs("FLAKY");
+        const size_t fx = fxFiles(flaky).size();
+        hostSampleLoadFails = 1;
+        s_worker->openBeat(flaky);
+        r.idle();
+        r.run(300);
+        CHECK(hostSampleLoadFails == 0);
+        CHECK(u.view.folder == flaky && !u.view.hasSample);
+        CHECK(u.toast == "FLAKY: sample not read, kept on the card" && textW(u.toast, kSmall) <= kW - 16);
+        r.shot(shots, "25_open_sample_kept");
+        changedAndSaved();
+        CHECK(u.view.saveOk && fsys::exists(flaky + "/sample.wav") && fxFiles(flaky).size() == fx);
+        s_worker->openBeat(flaky);
+        r.idle();
+        r.run(300);
+        CHECK(u.view.hasSample && sliceCount() == cuts && lookOn().tone == tone && events(kDrums) == notes);
+        // No memory either to keep its cuts and FX: the card has the only ones, and nothing is saved over them.
+        r.run(3000);
+        const std::string flakyJson = [&] { std::ifstream in(flaky + "/beat.json"); return std::string(std::istreambuf_iterator<char>(in), {}); }();
+        hostSampleLoadFails = 1;
+        g_noMemoryFor = sizeof(BeatMeta);
+        s_worker->openBeat(flaky);
+        r.idle();
+        r.run(300);
+        g_noMemoryFor = 0;
+        CHECK(u.view.folder == flaky && !u.view.hasSample);
+        changedAndSaved();
+        CHECK(!u.view.saveOk && fsys::exists(flaky + "/sample.wav") && fxFiles(flaky).size() == fx);
+        CHECK([&] { std::ifstream in(flaky + "/beat.json"); return std::string(std::istreambuf_iterator<char>(in), {}); }() == flakyJson);
+        r.run(3000);
+        s_worker->openBeat(flaky);
+        r.idle();
+        r.run(300);
+        CHECK(u.view.hasSample && sliceCount() == cuts && lookOn().tone == tone);
+        // Cleared by hand it does go.
+        s_worker->clearSample();
+        r.idle();
+        changedAndSaved();
+        CHECK(!fsys::exists(flaky + "/sample.wav"));
+        // A card error on a file is not a file that is gone.
+        auto readBack = [](const std::string& path) {
+            std::ifstream in(path, std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        s_worker->openBeat(good);
+        r.idle();
+        r.run(1200);
+        s_worker->loadPad(2, (sd / "SAMPLES/Loop A.wav").string(), false);
+        r.idle();
+        changedAndSaved();
+        CHECK(fsys::exists(good + "/pad_03.wav"));
+        r.run(3000);
+        const std::string stat = copyAs("STAT");
+        const std::string take = readBack(stat + "/sample.wav"), pad = readBack(stat + "/pad_03.wav");
+        CHECK(!take.empty() && !pad.empty());
+        g_card.bad = "STAT/sample.wav";
+        s_worker->openBeat(stat);
+        r.idle();
+        r.run(300);
+        CHECK(u.view.folder == good && u.toast == "not opened: sample.wav cannot be read");
+        changedAndSaved();
+        g_card.bad.clear();
+        CHECK(readBack(stat + "/sample.wav") == take);
+        r.run(3000);
+        // One pad's sound: the beat opens, the pad is silent, and its file and name stay.
+        g_card.bad = "STAT/pad_03.wav";
+        s_worker->openBeat(stat);
+        r.idle();
+        r.run(300);
+        CHECK(u.view.folder == stat && (u.view.ownPads & 4) && u.view.padName[2] == "Loop A");
+        CHECK(u.toast == "STAT: a pad not read, kept on the card" && textW(u.toast, kSmall) <= kW - 16);
+        g_card.bad.clear();
+        r.run(1200);
+        changedAndSaved();
+        CHECK(u.view.saveOk && readBack(stat + "/pad_03.wav") == pad);
+        s_worker->openBeat(stat);
+        r.idle();
+        r.run(1200);
+        CHECK((u.view.ownPads & 4) && u.view.padName[2] == "Loop A" && u.toast == "opened STAT");
+        r.run(3000);
+
+        // A folder copied on a computer names the beat it was copied from: that one is not saved over.
+        const std::string copied = (sd / "BEATS/COPIED").string();
+        fsys::copy(good, copied);
+        const std::string before = readBack(good + "/beat.json");
+        s_worker->openBeat(copied);
+        r.idle();
+        r.run(1200);
+        changedAndSaved();
+        CHECK(u.view.saveOk && u.view.folder == copied && readBack(good + "/beat.json") == before);
+
+        // A beat the list does not have is not written over by a new one of its name.
+        const std::string hidden = (sd / "BEATS/BEAT_77").string();
+        fsys::copy(good, hidden);
+        r.run(3000);
+        u.meta.name = "BEAT 77";
+        changedAndSaved();
+        r.idle();
+        CHECK(readBack(hidden + "/beat.json") == before);
+        CHECK(u.view.saveOk && u.meta.name != "BEAT 77" && fsys::exists(u.view.folder + "/beat.json") && u.view.folder != hidden);
+
+        s_worker->openBeat(good);
+        r.idle();
+        r.run(1200);
+        CHECK(u.view.folder == good && u.view.hasSample);
+    }
+
     // The card refuses: said, and asking again goes on.
     fsys::remove_all(sd / "BEATS");
     text(sd / "BEATS", "not a folder");
@@ -1766,6 +1955,7 @@ int main(int argc, char** argv) {
 
     lv_DestroyBeatFlow(root);
     r.run(100);
+    if (!g_failed) fsys::remove_all(sd);
     std::printf(g_failed ? "%d checks failed\n" : "ok\n", g_failed);
     std::fflush(stdout);
     std::_Exit(g_failed ? 1 : 0);   // the worker's thread lives as long as the board

@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "TestDir.hpp"
 #include "beatflow/BeatFile.hpp"
 #include "beatflow/MicClean.hpp"
 
@@ -49,18 +50,18 @@ Result clean(std::vector<int16_t> d, MicRoom* room = nullptr) {
     b.data = d.data();
     b.frames = (uint32_t)d.size() / 2;
     b.channels = 2;
-    REQUIRE(writeWav("mic_in.wav", b));
+    REQUIRE(writeWav(tmpPath("mic_in.wav").c_str(), b));
     WavFile in;
-    REQUIRE(openWav("mic_in.wav", in));
+    REQUIRE(openWav(tmpPath("mic_in.wav"), in));
     crosspad::PortableFft fft;
     Result r;
-    REQUIRE(cleanMicTake(in, "mic_out.wav", fft, kMem, room ? *room : fresh, r.how));
-    REQUIRE(openWav("mic_out.wav", r.file));
+    REQUIRE(cleanMicTake(in, tmpPath("mic_out.wav").c_str(), fft, kMem, room ? *room : fresh, r.how));
+    REQUIRE(openWav(tmpPath("mic_out.wav"), r.file));
     CHECK(r.file.frames == in.frames);
     r.pcm.resize((size_t)r.file.frames * r.file.channels);
     REQUIRE(readFrames(r.file, readFileAt, 0, r.file.frames, r.pcm.data()) == r.file.frames);
-    std::remove("mic_in.wav");
-    std::remove("mic_out.wav");
+    std::remove(tmpPath("mic_in.wav").c_str());
+    std::remove(tmpPath("mic_out.wav").c_str());
     return r;
 }
 } // namespace

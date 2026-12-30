@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
+#include "TestDir.hpp"
 #include "beatflow/BeatFile.hpp"
 #include "beatflow/Chop.hpp"
 #include "beatflow/SampleTone.hpp"
@@ -17,11 +18,6 @@ namespace {
 constexpr uint32_t kRate = 44100, kFrames = 44100;
 int g_held = 0;
 const Allocator kMem{[](size_t n) { ++g_held; return std::malloc(n); }, [](void* p) { if (p) --g_held; std::free(p); }};
-
-std::string tmpPath(const char* name) {
-    const char* dir = std::getenv("TMPDIR");
-    return std::string(dir ? dir : "/tmp") + "/" + name;
-}
 
 /// Four hits a second of @p hz, dying away.
 WavFile source(uint8_t channels, float hz = 441.0f, float level = 0.6f) {

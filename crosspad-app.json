@@ -1,7 +1,7 @@
 {
   "name": "Beat Flow",
   "id": "beatflow",
-  "version": "0.9.9",
+  "version": "0.9.10",
   "description": "Beat Flow: a beat in a few minutes on one loop, from what the studio's apps make -- a kit's drums, a take from the Recorder or a Slicer kit on the pads, an 808 and a Pitch Play instrument in one scale; eight sequences and a chain, overdub with undo, played by CrossPad Studio's engines, saved to BEATS by itself; the one app of the beatflow firmware kit",
   "category": "music",
   "icon": "beatflow.png",
@@ -17,6 +17,7 @@
     "crosspad-gui": ">=2.26.0,<3.0.0"
   },
   "changelog": [
+    "0.9.10: a beat whose sample.wav or seq.bin cannot be read is not opened and says why, instead of opening without them and deleting the sample from the card with the next save. A file picked for SLICER that cannot be read leaves the sample that plays. A card error on the sample or on a pad's own sound no longer counts as the file being gone, a beat copied on a computer is saved to its own folder, and a new beat never takes the name of one the list missed",
     "0.9.9: every sequence has a sound of its own: FX and EDIT in SLICER, EDIT, volume, pan and pitch of the pads in DRUMS, and the EQ. The letter in the title says whose is being changed; NEW and COPY take the sound along, and a chain changes it on the beat. The kit, the sample and its cuts, the instruments, the four track faders and the MASTER stay the beat's. Beats of before open as they were. Fixed: with the memory nearly full, slices could stay silent once one of them had FX or an EDIT of its own",
     "0.9.8: FX on a single slice: ON SLICE / ON ALL beside APPLY chooses whose the knobs are. In ON SLICE a pad takes the next slice and the ones already turned wait for APPLY, so each can have a sound of its own, SPACE too: only the slice that has it rings, over the next ones. RESET brings one slice back as recorded; kept with the beat until new cuts are made. Fixed: the screen could show 90 BPM for a moment, and in the worst case a save could catch the beat half written",
     "0.9.7: SPACE on SLICER is a real reverb now: stereo, up to a 4 s hall, and it rings on after the slice. New in FX: CHORUS, FLANGER, PHASER and TREMOLO, stereo of a mono sample too, and the presets WIDE, JET, SWIRL, PULSE and HALL",
