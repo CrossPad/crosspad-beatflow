@@ -251,10 +251,19 @@ bool writeText(const std::string& path, const std::string& text) {
     return ok;
 }
 
+/// @p path's place on the card. Missing only while the folder it would be in
+/// answers: a card that is pulled out has none of its files, and that is Failed.
+crosspad::FsStat lookFor(const std::string& path) {
+    crosspad::IFileSystem& fs = crosspad::getFileSystem();
+    const crosspad::FsStat at = fs.stat(path.c_str(), nullptr);
+    if (at != crosspad::FsStat::Missing || fs.isDir(path.substr(0, path.rfind('/')).c_str())) return at;
+    return crosspad::FsStat::Failed;
+}
+
 /// A file of a beat, or the one it replaced when a save was cut short.
 std::string beatFile(const std::string& path) {
     crosspad::IFileSystem& fs = crosspad::getFileSystem();
-    return !fs.exists(path.c_str()) && fs.exists((path + ".bak").c_str()) ? path + ".bak" : path;
+    return fs.stat(path.c_str(), nullptr) == crosspad::FsStat::Missing && fs.exists((path + ".bak").c_str()) ? path + ".bak" : path;
 }
 
 std::string padFile(const std::string& folder, int pad) {
@@ -1047,7 +1056,8 @@ void Worker::doScan() {
     fs.forEach(beatsDir, [&](const char* name, bool isDir) {
         if (!isDir || name[0] == '.' || !std::strcmp(name, "SAMPLES")) return true;
         const std::string folder = beatsDir + "/" + name;
-        if (fs.exists(beatFile(folder + "/beat.json").c_str())) beats.push_back(ListEntry{folder, name});
+        /* One the card fails on is listed too: its name is taken. */
+        if (fs.stat(beatFile(folder + "/beat.json").c_str(), nullptr) != crosspad::FsStat::Missing) beats.push_back(ListEntry{folder, name});
         return beats.size() < 200;
     });
     std::sort(beats.begin(), beats.end(), byName);
@@ -2137,6 +2147,22 @@ void Worker::doClearSample() {
 
 // ── beats ────────────────────────────────────────────────────────────────
 
+/// @p folder into the list of beats by itself: a scan reads every kit on the card.
+void Worker::listBeat(const std::string& folder) {
+    const std::string name = folder.substr(folder.rfind('/') + 1);
+    xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
+    const auto at = std::lower_bound(view_.beats.begin(), view_.beats.end(), name,
+                                     [](const ListEntry& e, const std::string& n) { return e.name < n; });
+    if (at == view_.beats.end() || at->name != name) {
+        SharedList::List more(view_.beats.begin(), at);
+        more.push_back(ListEntry{folder, name});
+        more.insert(more.end(), at, view_.beats.end());
+        view_.beats.set(std::move(more));
+        ++view_.listsRev;
+    }
+    xSemaphoreGive((SemaphoreHandle_t)lock_);
+}
+
 void Worker::doSave(const BeatMeta& in, bool quiet) {
     if (!quiet) setBusy("saving");
     auto over = [this](bool ok) {
@@ -2186,6 +2212,14 @@ void Worker::doSave(const BeatMeta& in, bool quiet) {
     crosspad::IFileSystem& fs = crosspad::getFileSystem();
     fs.makeDir(root.c_str());
     fs.makeDir(folder.c_str());
+    /* A new beat's name was free in the list. A list the card did not give
+     * whole says so of a beat that is there: that one is not written over. */
+    if (folder != view_.folder && lookFor(beatFile(folder + "/beat.json")) == crosspad::FsStat::Found) {
+        listBeat(folder);
+        done(beatFolderName(meta.name) + " is on the card: taking the next name");
+        over(false);
+        return;
+    }
     bool ok = writeText(folder + "/beat.json.part", beatJson(*beat, meta));
     if (ok) {
         std::FILE* f = std::fopen((folder + "/seq.bin.part").c_str(), "wb");
@@ -2254,22 +2288,12 @@ void Worker::doSave(const BeatMeta& in, bool quiet) {
         for (int p = 0; p < kPads; ++p)
             if (own_[p] && own_[p]->file.path == padFile(folder, p) + ".bak") doLoadPad(PadJob{(uint8_t)p, padFile(folder, p), false, false}, meta.padName[p], true);
     }
-    xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
     if (ok) {
+        xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
         view_.folder = folder;
-        /* Into the list by itself: a scan reads every kit on the card. */
-        const std::string name = beatFolderName(meta.name);
-        const auto at = std::lower_bound(view_.beats.begin(), view_.beats.end(), name,
-                                         [](const ListEntry& e, const std::string& n) { return e.name < n; });
-        if (at == view_.beats.end() || at->name != name) {
-            SharedList::List more(view_.beats.begin(), at);
-            more.push_back(ListEntry{folder, name});
-            more.insert(more.end(), at, view_.beats.end());
-            view_.beats.set(std::move(more));
-            ++view_.listsRev;
-        }
+        xSemaphoreGive((SemaphoreHandle_t)lock_);
+        listBeat(folder);
     }
-    xSemaphoreGive((SemaphoreHandle_t)lock_);
     if (!ok) done("could not save, check the card");
     else if (!quiet) done("saved " + beatFolderName(meta.name));
     over(ok);
@@ -2282,19 +2306,22 @@ bool Worker::doOpen(const std::string& folder) {
     BeatMeta meta;
     if (!opened || !readText(beatFile(folder + "/beat.json"), text)) { done("cannot open the beat"); return false; }
     if (!parseBeatJson(text, *opened, meta, &why)) { done(why); return false; }
+    /* A folder copied on a computer still says the name of the one it was
+     * copied from, and would be saved over that one. */
+    const std::string folderName = folder.substr(folder.rfind('/') + 1);
+    if (beatFolderName(meta.name) != folderName && beatFolderName(folderName) == folderName) meta.name = folderName;
     /* Its notes and its sample are read before anything of the beat that is
      * open is touched: one opened without them would be saved without them,
      * and the take would be gone from the card. Not read, it is not opened. */
-    crosspad::IFileSystem& card = crosspad::getFileSystem();
     const std::string seqBin = beatFile(folder + "/seq.bin");
-    if (card.exists(seqBin.c_str())) {
+    if (lookFor(seqBin) != crosspad::FsStat::Missing) {
         std::FILE* f = std::fopen(seqBin.c_str(), "rb");
         const bool read = f && readSeqBin(f, *opened);
         if (f) std::fclose(f);
         if (!read) { done("not opened: seq.bin cannot be read"); return false; }
     }
     const std::string sampleWav = beatFile(folder + "/sample.wav");
-    const bool sampleThere = meta.hasSample && card.exists(sampleWav.c_str());
+    const bool sampleThere = meta.hasSample && lookFor(sampleWav) != crosspad::FsStat::Missing;
     if (sampleThere) {
         std::unique_ptr<WavFile> probe(new (std::nothrow) WavFile());
         if (!probe || !openWav(sampleWav, *probe, &why)) {
@@ -2312,6 +2339,7 @@ bool Worker::doOpen(const std::string& folder) {
     };
     const int kit = find(view_.kits, meta.kit);
     const int bass = noteFile(kBass, meta.bass);
+    bool padsLost = false;
     dropLooks();
     const Look& was = *looks_[0];
     const bool edited = std::any_of(was.edits, was.edits + kPads, [](const PadEdit& e) { return e.any(); });
@@ -2319,7 +2347,18 @@ bool Worker::doOpen(const std::string& folder) {
     for (int p = 0; p < kPads; ++p)
         if (meta.ownPads & (1u << p)) {
             const std::string file = beatFile(padFile(folder, p));
-            doLoadPad(PadJob{(uint8_t)p, crosspad::getFileSystem().exists(file.c_str()) ? file : std::string(), false, false}, meta.padName[p]);
+            const crosspad::FsStat at = lookFor(file);
+            if (at == crosspad::FsStat::Missing) {
+                doEmptyPad((uint8_t)p);
+            } else if (at == crosspad::FsStat::Failed || !doLoadPad(PadJob{(uint8_t)p, file, false, false}, meta.padName[p])) {
+                /* Not read this time: silent, and a save leaves its file and its name. */
+                doEmptyPad((uint8_t)p);
+                padFrom_[p] = padFile(folder, p);
+                xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
+                view_.padName[p] = meta.padName[p];
+                xSemaphoreGive((SemaphoreHandle_t)lock_);
+                padsLost = true;
+            }
         }
     for (uint8_t s = 0; s < kSeqs; ++s) {
         if (!opened->seqs[s].used || !addLook(s, 0)) continue;
@@ -2342,6 +2381,7 @@ bool Worker::doOpen(const std::string& folder) {
     std::string lost;
     if (!sampleThere) doClearSample();
     else if (!doReloadSample(folder, meta)) lost = ": sample not read, kept on the card";
+    if (lost.empty() && padsLost) lost = ": a pad not read, kept on the card";
     if (view_.hasSample && !meta.sampleFrom.empty()) {   // its own name, not sample.wav's (0.1 wrote a path)
         xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
         view_.sampleName = meta.sampleFrom.find('/') == std::string::npos ? meta.sampleFrom : baseName(meta.sampleFrom);
@@ -2357,6 +2397,7 @@ bool Worker::doOpen(const std::string& folder) {
     view_.folder = folder;
     ++view_.openedRev;
     xSemaphoreGive((SemaphoreHandle_t)lock_);
+    listBeat(folder);
     done(!lost.empty() ? meta.name + lost : "opened " + meta.name + (missing ? " (some sounds are not on the card)" : ""));
     return true;
 }

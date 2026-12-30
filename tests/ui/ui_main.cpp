@@ -9,12 +9,14 @@
 #include "gui_test_platform.h"
 #include "lvgl_headless.h"
 
+#include <crosspad/platform/PosixFileSystem.hpp>
 #include <crosspad/kit/KitPathUtils.hpp>
 #include <crosspad/kit/PortableKitLoader.hpp>
 
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <unistd.h>
 
 namespace fsys = std::filesystem;
 
@@ -114,6 +116,17 @@ void kit(const fsys::path& dir, const char* name, const char* extra, bool slice)
 
 lv_point_t g_finger;
 bool g_down = false;
+
+/// The host's card, one that fails on the files whose path has @p bad in it: there, and not to be looked at.
+struct FailingCard : crosspad::PosixFileSystem {
+    std::string bad;
+    bool fails(const char* path) const { return !bad.empty() && std::strstr(path, bad.c_str()); }
+    crosspad::FsStat stat(const char* path, crosspad::FileStat* out) override {
+        return fails(path) ? crosspad::FsStat::Failed : crosspad::PosixFileSystem::stat(path, out);
+    }
+    int openRead(const char* path) override { return fails(path) ? -1 : crosspad::PosixFileSystem::openRead(path); }
+};
+FailingCard g_card;
 
 struct Rig {
     guitest::GuiFixture f;
@@ -219,7 +232,7 @@ uint16_t events(uint8_t track) {
 
 int main(int argc, char** argv) {
     const char* shots = argc > 1 ? argv[1] : nullptr;
-    const fsys::path sd = fsys::temp_directory_path() / "beatflow_ui_sd";
+    const fsys::path sd = fsys::temp_directory_path() / ("beatflow_ui_sd_" + std::to_string(getpid()));   // two runs side by side
     fsys::remove_all(sd);
     kit(sd / "crosspad/drums/NY_GRIT", "NY GRIT", "\"category\":\"drums\",", false);
     kit(sd / "crosspad/kits/POP_PERF", "POP PERF", "", false);
@@ -239,6 +252,7 @@ int main(int argc, char** argv) {
     crosspad::PortableKitLoader kits(sd.string());
     auto& svc = crosspad::getPlatformServices();
     svc.kitManager = &kits;
+    svc.setFileSystem(&g_card);
     svc.setAudioModule(&g_audio);
     svc.sampleTools = &g_tools;
     svc.inputGain = &g_gain;
@@ -1833,6 +1847,68 @@ int main(int argc, char** argv) {
         r.idle();
         changedAndSaved();
         CHECK(!fsys::exists(flaky + "/sample.wav"));
+        // A card error on a file is not a file that is gone.
+        auto readBack = [](const std::string& path) {
+            std::ifstream in(path, std::ios::binary);
+            return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        };
+        s_worker->openBeat(good);
+        r.idle();
+        r.run(1200);
+        s_worker->loadPad(2, (sd / "SAMPLES/Loop A.wav").string(), false);
+        r.idle();
+        changedAndSaved();
+        CHECK(fsys::exists(good + "/pad_03.wav"));
+        r.run(3000);
+        const std::string stat = copyAs("STAT");
+        const std::string take = readBack(stat + "/sample.wav"), pad = readBack(stat + "/pad_03.wav");
+        CHECK(!take.empty() && !pad.empty());
+        g_card.bad = "STAT/sample.wav";
+        s_worker->openBeat(stat);
+        r.idle();
+        r.run(300);
+        CHECK(u.view.folder == good && u.toast == "not opened: sample.wav cannot be read");
+        changedAndSaved();
+        g_card.bad.clear();
+        CHECK(readBack(stat + "/sample.wav") == take);
+        r.run(3000);
+        // One pad's sound: the beat opens, the pad is silent, and its file and name stay.
+        g_card.bad = "STAT/pad_03.wav";
+        s_worker->openBeat(stat);
+        r.idle();
+        r.run(300);
+        CHECK(u.view.folder == stat && (u.view.ownPads & 4) && u.view.padName[2] == "Loop A");
+        CHECK(u.toast == "STAT: a pad not read, kept on the card" && textW(u.toast, kSmall) <= kW - 16);
+        g_card.bad.clear();
+        r.run(1200);
+        changedAndSaved();
+        CHECK(u.view.saveOk && readBack(stat + "/pad_03.wav") == pad);
+        s_worker->openBeat(stat);
+        r.idle();
+        r.run(1200);
+        CHECK((u.view.ownPads & 4) && u.view.padName[2] == "Loop A" && u.toast == "opened STAT");
+        r.run(3000);
+
+        // A folder copied on a computer names the beat it was copied from: that one is not saved over.
+        const std::string copied = (sd / "BEATS/COPIED").string();
+        fsys::copy(good, copied);
+        const std::string before = readBack(good + "/beat.json");
+        s_worker->openBeat(copied);
+        r.idle();
+        r.run(1200);
+        changedAndSaved();
+        CHECK(u.view.saveOk && u.view.folder == copied && readBack(good + "/beat.json") == before);
+
+        // A beat the list does not have is not written over by a new one of its name.
+        const std::string hidden = (sd / "BEATS/BEAT_77").string();
+        fsys::copy(good, hidden);
+        r.run(3000);
+        u.meta.name = "BEAT 77";
+        changedAndSaved();
+        r.idle();
+        CHECK(readBack(hidden + "/beat.json") == before);
+        CHECK(u.view.saveOk && u.meta.name != "BEAT 77" && fsys::exists(u.view.folder + "/beat.json") && u.view.folder != hidden);
+
         s_worker->openBeat(good);
         r.idle();
         r.run(1200);
@@ -1853,6 +1929,7 @@ int main(int argc, char** argv) {
 
     lv_DestroyBeatFlow(root);
     r.run(100);
+    if (!g_failed) fsys::remove_all(sd);
     std::printf(g_failed ? "%d checks failed\n" : "ok\n", g_failed);
     std::fflush(stdout);
     std::_Exit(g_failed ? 1 : 0);   // the worker's thread lives as long as the board

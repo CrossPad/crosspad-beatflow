@@ -209,6 +209,7 @@ private:
     bool rebuildPad(uint8_t seq, uint8_t pad);
     void cleanEdits();
     void doClearSample();
+    void listBeat(const std::string& folder);
     void doSave(const BeatMeta& meta, bool quiet);
     bool doOpen(const std::string& folder);
     void doExport(const BeatMeta& meta, uint8_t seq);
