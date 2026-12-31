@@ -1412,6 +1412,15 @@ void freshName() {
     }
 }
 
+/// The beat on screen has the name of another one on the card.
+bool nameTaken() {
+    const Ui& u = *s_ui;
+    const std::string name = beatFolderName(u.meta.name);
+    for (const auto& b : u.view.beats)
+        if (b.name == name) return b.path != u.view.folder;
+    return false;
+}
+
 /// @p beat to the engine, none: a new, empty one; it is held until the engine has read it.
 void loadBeat(std::shared_ptr<const BeatData> beat) {
     Ui& u = *s_ui;
@@ -1473,6 +1482,12 @@ void autosave() {
     if (u.saving && u.view.saveRev != u.saveRev) {
         u.saving = false;
         if (u.view.saveOk) u.savedKey = u.askedKey;
+        else if (nameTaken()) {      // someone's beat the list did not have: the next name, and again
+            u.saveRev = u.view.saveRev;
+            freshName();
+            saveBeat(true);
+            return;
+        }
         if (u.after != After::None) {
             if (u.view.saveOk) runAfter();
             else {

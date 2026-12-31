@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "StudioRig.hpp"
+#include "TestDir.hpp"
 #include "beatflow/BeatFile.hpp"
 
 #include <cmath>
@@ -296,26 +297,26 @@ TEST_CASE("CardSound: 24 bit is narrowed, a copy is the part asked for", "[beatf
         f[45 + 3 * i] = (uint8_t)v;
         f[46 + 3 * i] = (uint8_t)(v >> 8);
     }
-    std::FILE* o = std::fopen("/tmp/bf_24.wav", "wb");
+    std::FILE* o = std::fopen(tmpPath("bf_24.wav").c_str(), "wb");
     REQUIRE(o);
     std::fwrite(f.data(), 1, f.size(), o);
     std::fclose(o);
     WavFile w;
-    REQUIRE(openWav("/tmp/bf_24.wav", w));
+    REQUIRE(openWav(tmpPath("bf_24.wav"), w));
     CHECK(w.frames == n);
     std::vector<int16_t> d(n * 2 + 1, 77);
     REQUIRE(readFrames(w, readFileAt, 10, n, d.data()) == n - 10);
     uint32_t bad = 0;
     for (uint32_t i = 0; i < (n - 10) * 2; ++i) bad += d[i] != (int16_t)((i + 20) * 3 - 9000);
     CHECK(bad == 0);
-    REQUIRE(copyWav(w, 100, 2100, 1.0f, 44100, "/tmp/bf_copy.wav"));
+    REQUIRE(copyWav(w, 100, 2100, 1.0f, 44100, tmpPath("bf_copy.wav").c_str()));
     WavFile c;
-    REQUIRE(openWav("/tmp/bf_copy.wav", c));
+    REQUIRE(openWav(tmpPath("bf_copy.wav"), c));
     CHECK(c.frames == 2000);
     CHECK(c.rate == 44100);
     CHECK(c.bits == 16);
     int16_t first[2];
     REQUIRE(readFrames(c, readFileAt, 0, 1, first) == 1);
     CHECK(first[0] == 200 * 3 - 9000);
-    CHECK(!openWav("/tmp/bf_missing.wav", c));
+    CHECK(!openWav(tmpPath("bf_missing.wav"), c));
 }

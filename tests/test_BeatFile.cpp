@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "StudioRig.hpp"
+#include "TestDir.hpp"
 #include "beatflow/BeatFile.hpp"
 #include "beatflow/Chop.hpp"
 #include "beatflow/Export.hpp"
@@ -13,13 +14,6 @@
 #include <vector>
 
 using namespace beatflow;
-
-namespace {
-std::string tmpPath(const char* name) {
-    const char* dir = std::getenv("TMPDIR");
-    return std::string(dir ? dir : "/tmp") + "/" + name;
-}
-}
 
 TEST_CASE("BeatFile: a beat comes back as it was saved", "[beatflow]") {
     auto a = std::make_unique<BeatData>();
