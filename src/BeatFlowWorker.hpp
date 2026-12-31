@@ -235,6 +235,13 @@ private:
     View view_;
     // Requests (under lock_).
     uint32_t pending_ = 0;
+#if !defined(ESP_PLATFORM)
+    bool hostWorking_ = false;               ///< jobs were taken and are not over
+public:
+    /// A test: nothing is asked and nothing is being done, what the screen is not told of included.
+    bool hostIdle();
+private:
+#endif
     int      reqKit_ = -1, reqBass_ = -1, reqPitch_ = -1, reqSlice_ = 0;
     int32_t  reqCutFrames_ = 0;
     ChopMode reqChop_ = ChopMode::Equal16;

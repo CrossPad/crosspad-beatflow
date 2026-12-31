@@ -1085,10 +1085,8 @@ void closeTone(bool apply) {
     if (!u.toneAll) u.toneNew.set(u.toneOf, u.tone, toneOf(u.toneOf));
     if (apply && u.toneAll) s_worker->setTone(u.heldSeq, u.tone);
     else if (apply && u.toneNew.own) s_worker->setSliceTones(u.heldSeq, u.toneNew.own, u.cutsRevSeen, u.toneNew.tone);
-    else {
-        s_worker->endTrial();
-        if (apply) toast("nothing was turned");
-    }
+    else if (apply) toast("nothing was turned");
+    s_worker->endTrial();                    // the last: one asked for and not begun yet would else be heard over what was applied
     u.toneNew = SliceTones{};
     u.toneEdit = u.edit = u.toneHear = false;
     u.toneAt = 0;

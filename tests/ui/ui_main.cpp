@@ -199,9 +199,12 @@ struct Rig {
     }
     void idle() {
         run(300);   // what was asked is taken up
-        for (int i = 0; i < 600; ++i) {
+        for (int i = 0; i < 3000; ++i) {
             run(50);
-            if (s_ui->view.listsReady && s_ui->view.busy.empty() && !s_ui->saving) return;
+            /* The board's time is quicker than the worker's here: it is asked itself, and what it left is seen in one more look. */
+            if (!s_worker->hostIdle()) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); continue; }
+            run(50);
+            if (s_worker->hostIdle() && s_ui->view.listsReady && s_ui->view.busy.empty() && !s_ui->saving) return;
         }
         CHECK(!"the worker never finished");
     }

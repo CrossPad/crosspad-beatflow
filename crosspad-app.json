@@ -1,7 +1,7 @@
 {
   "name": "Beat Flow",
   "id": "beatflow",
-  "version": "0.12.4",
+  "version": "0.12.5",
   "description": "Beat Flow: a beat in a few minutes on one loop, from what the studio's apps make -- a kit's drums, a take from the Recorder or a Slicer kit on the pads, an 808 and a Pitch Play instrument in one scale; eight sequences and a chain, overdub with undo, played by CrossPad Studio's engines, saved to BEATS by itself; the one app of the beatflow firmware kit",
   "category": "music",
   "icon": "beatflow.png",
@@ -17,6 +17,7 @@
     "crosspad-gui": ">=2.26.0,<3.0.0"
   },
   "changelog": [
+    "0.12.5: APPLY pressed in SLICER's FX right after a knob, while the card is busy, left the slice playing its two-second trial in place of all of it",
     "0.12.4: 0.12.3 with what 0.9.10 fixed",
     "0.12.3: VOL on SLICER's main screen beside PITCH: the level of the whole sample, the same as SLICER's fader in MIX",
     "0.12.2: the battery on the bar opens the quick settings, by a touch or with the encoder, which now stops on it",

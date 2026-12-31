@@ -545,6 +545,15 @@ void Worker::tryTone(uint8_t seq, const Tone& tone, uint8_t slice) {
     post(kJobTry);
 }
 
+#if !defined(ESP_PLATFORM)
+bool Worker::hostIdle() {
+    xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
+    const bool idle = !pending_ && !hostWorking_;
+    xSemaphoreGive((SemaphoreHandle_t)lock_);
+    return idle;
+}
+#endif
+
 void Worker::endTrial() {
     xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
     reqTry_ = -1;
@@ -738,6 +747,9 @@ void Worker::run() {
             xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
             const uint32_t jobs = pending_;
             pending_ = 0;
+#if !defined(ESP_PLATFORM)
+            hostWorking_ = jobs != 0;
+#endif
             const int kit = reqKit_, bass = reqBass_, pitch = reqPitch_, slice = reqSlice_;
             const int32_t cut = reqCutFrames_;
             reqCutFrames_ = 0;
