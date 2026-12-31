@@ -3,6 +3,7 @@
 #include "beatflow/BeatEngine.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -585,6 +586,7 @@ TEST_CASE("BeatEngine: what is read while the render writes is whole, never a be
         while (!over) {
             engine->pushCmd(c);
             engine->process(64);
+            std::this_thread::sleep_for(std::chrono::microseconds(100));     // a render has time to spare; without it no read ever fits
         }
     });
     auto got = std::make_unique<BeatData>();
@@ -601,4 +603,120 @@ TEST_CASE("BeatEngine: what is read while the render writes is whole, never a be
     over = true;
     render.join();
     CHECK(bad == 0);
+}
+
+namespace {
+/// The rig with effects held by hand, as the player hands them over; what the sequence holds after each block.
+struct FxRig : Rig {
+    uint16_t hand = 0;
+    uint8_t amount = 60, heard = 0;
+    uint16_t seq = 0;
+    void go(uint64_t frame) {
+        while (rec.base < frame) {
+            e->holdFx(hand, amount);
+            run(1);
+            seq = e->sequencedFx(heard);
+        }
+    }
+    FxList list() {
+        Seq s;
+        REQUIRE(e->readSeq(0, s));
+        return s.fx;
+    }
+};
+} // namespace
+
+TEST_CASE("BeatEngine: an effect held while the effects record plays from the next pass on", "[beatflow]") {
+    FxRig r;
+    r.cmd(CmdType::SetBars, 0, 1);
+    r.cmd(CmdType::Record, kFxLane);
+    r.go(r.rec.base + 64);
+    const uint64_t t0 = r.rec.base - 64;
+    CHECK(r.e->status().rec == (int8_t)kFxLane);
+    r.go(t0 + 98 * kTick);                        // a little late for beat two
+    r.hand = 1u << 5;
+    r.amount = 80;
+    r.go(t0 + 145 * kTick);
+    CHECK(r.seq == 0);                            // by hand it sounds, not twice
+    r.hand = 0;
+    r.go(t0 + 150 * kTick);
+    REQUIRE(r.list().count == 1);
+    CHECK(r.list().ev[0].tick == 96);
+    CHECK(r.list().ev[0].len == 48);
+    CHECK(r.list().ev[0].vel == 80);
+    CHECK(r.seq == 0);
+    r.cmd(CmdType::Record, kFxLane);              // off: it plays on
+    r.go(t0 + kBar + 90 * kTick);
+    CHECK(r.seq == 0);
+    r.go(t0 + kBar + 100 * kTick);
+    CHECK(r.seq == 1u << 5);
+    CHECK(r.heard == 80);
+    r.go(t0 + kBar + 144 * kTick);                // over when the next hit comes
+    CHECK(r.seq == 0);
+    r.go(t0 + 2 * kBar + 100 * kTick);
+    CHECK(r.seq == 1u << 5);
+    r.cmd(CmdType::Stop);
+    r.go(r.rec.base + 64);
+    CHECK(r.seq == 0);
+}
+
+TEST_CASE("BeatEngine: an effect held over the loop's end is in both passes once, UNDO and CLEAR work on it", "[beatflow]") {
+    FxRig r;
+    r.cmd(CmdType::SetBars, 0, 1);
+    r.cmd(CmdType::Record, kFxLane);
+    r.go(r.rec.base + 64);
+    const uint64_t t0 = r.rec.base - 64;
+    r.go(t0 + 288 * kTick);
+    r.hand = 1u << 2;
+    r.go(t0 + 4 * kBar + 96 * kTick);
+    r.hand = 0;
+    r.go(t0 + 4 * kBar + 100 * kTick);
+    FxList l = r.list();
+    REQUIRE(l.count == 2);
+    CHECK((l.ev[0].tick == 0 && l.ev[0].len == 384));      // held all through a pass
+    CHECK((l.ev[1].tick == 288 && l.ev[1].len == 96));
+    r.cmd(CmdType::Undo);                         // the newest pass that recorded anything: the full one
+    r.go(r.rec.base + 64);
+    REQUIRE(r.list().count == 1);
+    CHECK(r.list().ev[0].tick == 288);
+    r.cmd(CmdType::ClearTrack, kFxLane);
+    r.go(r.rec.base + 64);
+    CHECK(r.list().count == 0);
+    r.cmd(CmdType::Undo);
+    r.go(r.rec.base + 64);
+    CHECK(r.list().count == 1);
+    r.cmd(CmdType::Double, 0);
+    r.go(r.rec.base + 64);
+    REQUIRE(r.list().count == 2);
+    CHECK(r.list().ev[1].tick == 288 + 384);
+    r.cmd(CmdType::CopySeq, 0, 3);
+    r.go(r.rec.base + 64);
+    Seq s;
+    REQUIRE(r.e->readSeq(3, s));
+    CHECK(s.fx.count == 2);
+    CHECK(s.fxUsed() == 1u << 2);
+}
+
+TEST_CASE("BeatEngine: a tap just before the loop's end is on the one, STOP ends what is held", "[beatflow]") {
+    FxRig r;
+    r.cmd(CmdType::SetBars, 0, 1);
+    r.cmd(CmdType::Record, kFxLane);
+    r.go(r.rec.base + 64);
+    const uint64_t t0 = r.rec.base - 64;
+    r.go(t0 + 378 * kTick);
+    r.hand = 1u << 15;
+    r.go(t0 + 381 * kTick);
+    r.hand = 0;
+    r.go(t0 + 383 * kTick);
+    REQUIRE(r.list().count == 1);
+    CHECK((r.list().ev[0].tick == 0 && r.list().ev[0].len == 24));
+    r.go(t0 + kBar + 5 * kTick);
+    CHECK(r.seq == 1u << 15);
+    r.go(t0 + kBar + 192 * kTick);
+    r.hand = 1;
+    r.go(t0 + kBar + 240 * kTick);
+    r.cmd(CmdType::Stop);
+    r.go(r.rec.base + 640);                       // still held
+    REQUIRE(r.list().count == 2);
+    CHECK((r.list().ev[1].tick == 192 && r.list().ev[1].len == 48));
 }

@@ -31,7 +31,18 @@ bool hasSpace(const ExportJob& job) {
     if (!job.beat->chainLen) return hasSpace(job, job.seq < kSeqs ? job.seq : (uint8_t)0);
     return std::any_of(job.beat->chain, job.beat->chain + job.beat->chainLen, [&](const ChainStep& c) { return hasSpace(job, c.seq); });
 }
-uint32_t tailFrames(const ExportJob& job) { return hasSpace(job) ? 4 * job.rate : job.rate; }
+/// The effects performed in what is exported.
+uint16_t fxOf(const ExportJob& job) {
+    const BeatData& b = *job.beat;
+    uint16_t fx = b.chainLen ? 0 : b.seqs[job.seq < kSeqs ? job.seq : 0].fxUsed();
+    for (int i = 0; i < b.chainLen; ++i) fx |= b.seqs[b.chain[i].seq].fxUsed();
+    return fx;
+}
+/// DUB feeds on itself: its echoes go on for as long as the bus lets them.
+uint32_t tailFrames(const ExportJob& job) {
+    const uint16_t fx = fxOf(job);
+    return (fx & 1u << kFxDub ? 8 : hasSpace(job) || (fx & MasterBus::kEchoes) ? 4 : 1) * job.rate;
+}
 
 /// The music without its tail, a loop at a time as the engine counts it.
 uint32_t musicFrames(const ExportJob& job) {
@@ -72,7 +83,7 @@ bool exportBeat(const ExportJob& job, const char* path, ExportProgress progress,
         player->setSpace(job.look[q].space, q);
     }
     player->master().set(job.master);
-    if (hasSpace(job) && !player->enableSpace()) return fail("not enough memory to export");
+    if ((hasSpace(job) && !player->enableSpace()) || !player->master().enableFx(fxOf(job))) return fail("not enough memory to export");
     for (uint8_t t = 0; t < kTracks; ++t) {
         player->setLevel(t, job.level[t]);
         if (job.sounds[t]) player->sampler().load(t, *job.sounds[t]);
@@ -100,7 +111,7 @@ bool exportBeat(const ExportJob& job, const char* path, ExportProgress progress,
     std::FILE* f = std::fopen(path, "wb");
     if (!f) return fail("cannot write the file");
     const uint32_t music = musicFrames(job);
-    const uint32_t total = music + tailFrames(job);
+    const uint32_t total = music + tailFrames(job), fade = (total - music) / 4;
     uint8_t hdr[44];
     wavHeader(hdr, 2, job.rate, total);
     bool ok = std::fwrite(hdr, 1, sizeof hdr, f) == sizeof hdr;
@@ -120,7 +131,8 @@ bool exportBeat(const ExportJob& job, const char* path, ExportProgress progress,
         std::fill(mix, mix + n * 2, 0.0f);
         renderPiece(*player, mix, n);
         for (uint32_t i = 0; i < n * 2; ++i) {
-            const float x = std::clamp(mix[i], -1.0f, 1.0f);
+            const uint32_t left = total - done - i / 2;          // what still rings goes out, it is not cut
+            const float x = std::clamp(mix[i], -1.0f, 1.0f) * (left < fade ? (float)left / (float)fade : 1.0f);
             pcm[i] = (int16_t)(x * 32767.0f);
         }
         ok = std::fwrite(pcm, sizeof(int16_t), n * 2, f) == n * 2;
@@ -152,6 +164,7 @@ bool renderFreeze(const ExportJob& job, uint8_t track, FrozenAudio& out, const A
     player->sampler().setCard(job.pool, job.growPool);
     if (!player->sampler().ok()) return fail("not enough memory to freeze");
     player->setClickEnabled(false);
+    player->leaveFxOut();
     for (uint8_t p = 0; p < kPads; ++p) player->sampler().setPadMix(p, job.look[job.seq].pads[p], job.seq);
     player->sampler().setSamplePitch(job.look[job.seq].samplePitch, job.seq);
     for (uint8_t t = 0; t < kTracks; ++t) player->setLevel(t, t == track ? 1.0f : 0.0f);

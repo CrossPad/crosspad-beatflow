@@ -1008,6 +1008,45 @@ int main(int argc, char** argv) {
     CHECK(s_player->master().fx() == 1u << kFxEcho);
     onPowerBack(nullptr);
     CHECK(s_player->master().fx() == 0);
+    // REC there: what is held goes into the sequence, plays without a hand, and is taken out by CLEAR.
+    {
+        r.tap(174, 54);                            // CLEAR: nothing yet
+        CHECK(u.st.undoSteps == s_engine->status().undoSteps);
+        const uint16_t undo = u.st.undoSteps;
+        r.tap(143, 20);
+        r.run(100);
+        CHECK(u.st.rec == kFxLane);
+        CHECK(headName().find("REC") == 0);
+        s_padLogic->onPadPress(r.f.padManager, kFxHighpass, 100);
+        r.run(400);
+        r.shot(shots, "38_fx_rec");
+        s_padLogic->onPadRelease(r.f.padManager, kFxHighpass);
+        r.run(200);
+        r.tap(143, 20);                            // recording ends, it plays on
+        r.run(100);
+        CHECK(u.st.rec < 0);
+        CHECK(u.st.playing);
+        CHECK(s_seq->fxUsed() == 1u << kFxHighpass);
+        CHECK(s_player->master().fx() == 0);
+        bool heard = false;
+        for (int i = 0; i < 1200 && !heard; ++i) {
+            r.run(20);
+            heard = s_player->master().sounding() == 1u << kFxHighpass;
+        }
+        CHECK(heard);
+        r.shot(shots, "39_fx_played");
+        r.turnTo({Obj::Chip, kChipFxClear});
+        encoderClick();
+        r.run(100);
+        CHECK(s_seq->fx.count == 0);
+        cmd(CmdType::Undo);
+        r.run(100);
+        CHECK(s_seq->fxUsed() == 1u << kFxHighpass);
+        cmd(CmdType::Undo);
+        r.run(100);
+        CHECK(s_seq->fx.count == 0);
+        CHECK(u.st.undoSteps == undo);
+    }
 
     // Nothing on the card while it plays; saved by itself once stopped.
     CHECK(u.st.playing);
@@ -2185,6 +2224,113 @@ int main(int argc, char** argv) {
         r.idle();
         r.run(1200);
         CHECK(u.view.folder == good && u.view.hasSample);
+    }
+
+    // A beat gets another name, typed on the screen's keyboard: its folder goes with it.
+    {
+        auto find = [](const lv_obj_class_t* type) {
+            std::vector<lv_obj_t*> all = {lv_layer_top(), lv_screen_active()};
+            for (size_t i = 0; i < all.size(); ++i) {
+                if (lv_obj_check_type(all[i], type)) return all[i];
+                for (uint32_t k = 0; k < lv_obj_get_child_count(all[i]); ++k) all.push_back(lv_obj_get_child(all[i], (int32_t)k));
+            }
+            return (lv_obj_t*)nullptr;
+        };
+        auto type = [&](const char* name) {
+            lv_obj_t *field = find(&lv_textarea_class), *keys = find(&lv_keyboard_class);
+            CHECK(field && keys);
+            if (!field || !keys) return;
+            CHECK(u.meta.name == lv_textarea_get_text(field));
+            lv_textarea_set_text(field, name);
+            lv_obj_send_event(keys, LV_EVENT_READY, nullptr);
+            r.idle();
+            r.run(1200);
+            CHECK(!find(&lv_keyboard_class));
+        };
+        auto listed = [&](const char* name) {
+            return std::any_of(u.view.beats.begin(), u.view.beats.end(), [&](const ListEntry& e) { return e.name == name; });
+        };
+        r.run(3000);
+        const std::string was = u.view.folder, wasName = u.view.folder.substr(u.view.folder.rfind('/') + 1);
+        text(was + "/export_01.wav", "an export");
+        cmd(CmdType::NewSeq);
+        r.run(100);
+        const uint8_t seq = u.st.current;
+        CHECK(seq != 0);
+        u.meta.level[kBass] = 71;                  // not saved yet: it is, before
+        const uint16_t notes = events(kDrums);
+        const int cuts = sliceCount();
+        cmd(CmdType::Play);
+        r.run(200);
+        openPicker(Picker::Menu);
+        u.pickSel = kSetName;
+        r.run(50);
+        r.shot(shots, "41_menu_name");
+        encoderClick();
+        r.run(100);
+        CHECK(!overlayOpen() && !u.st.playing);
+        r.shot(shots, "42_name");
+        type("Night Drive");
+        const std::string now = (sd / "BEATS/NIGHT_DRIVE").string();
+        CHECK(u.meta.name == "Night Drive" && u.view.folder == now && u.toast.find("renamed") == 0);
+        CHECK(!fsys::exists(was) && fsys::exists(now + "/beat.json") && fsys::exists(now + "/export_01.wav") && fsys::exists(now + "/sample.wav"));
+        CHECK(listed("NIGHT_DRIVE") && !listed(wasName.c_str()));
+        CHECK(u.st.current == seq && events(kDrums) == notes && u.meta.level[kBass] == 71);
+        CHECK(u.view.hasSample && sliceCount() == cuts && sliceFile(0).find("/BEATS/" + wasName + "/") == std::string::npos);
+        { std::ifstream in(sd / "BEATS/.last"); std::string last; std::getline(in, last); CHECK(last == "NIGHT_DRIVE"); }
+        CHECK(!beatUnsaved());
+        u.meta.level[kBass] = 72;                  // saved where it is now
+        saveBeat(false);
+        r.idle();
+        CHECK(u.view.saveOk && !fsys::exists(was));
+
+        // From the list, which stands on the beat that is open.
+        r.tab(kTabSeq);
+        openPicker(Picker::Beat);
+        CHECK(u.pickSel > 0 && pickText(u.pickSel) == "NIGHT_DRIVE");
+        u.pickSel = 0;
+        r.run(50);
+        r.shot(shots, "43_list_rename");
+        // A name that is taken, one that is none, and leaving it.
+        encoderClick();
+        r.run(100);
+        type("samples");
+        CHECK(u.meta.name == "Night Drive" && u.view.folder == now);
+        fsys::create_directories(sd / "BEATS/UNLISTED");
+        askName();
+        r.run(100);
+        type("unlisted");
+        CHECK(u.meta.name == "Night Drive" && u.view.folder == now && fsys::exists(now + "/beat.json"));
+        askName();
+        r.run(100);
+        type("?!");
+        CHECK(u.meta.name == "Night Drive");
+        askName();
+        r.run(100);
+        crosspad_gui::powerBack();
+        r.run(300);
+        CHECK(!find(&lv_keyboard_class) && u.meta.name == "Night Drive" && s_ui->confirm == Confirm::None);
+        // The same folder: only how it is written.
+        askName();
+        r.run(100);
+        type("NIGHT DRIVE");
+        CHECK(u.meta.name == "NIGHT DRIVE" && u.view.folder == now);
+        s_worker->openBeat(now);
+        r.idle();
+        r.run(1200);
+        CHECK(u.meta.name == "NIGHT DRIVE" && sliceCount() == cuts);
+        // One that is not on the card yet leaves the one before it alone.
+        newBeat();
+        r.idle();
+        r.run(1200);
+        askName();
+        r.run(100);
+        type("Fresh");
+        CHECK(u.meta.name == "Fresh" && fsys::exists(now + "/beat.json") && !fsys::exists(sd / "BEATS/FRESH"));
+        s_worker->openBeat(now);
+        r.idle();
+        r.run(1200);
+        CHECK(u.meta.name == "NIGHT DRIVE");
     }
 
     // The card refuses: said, and asking again goes on.

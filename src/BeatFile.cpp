@@ -238,6 +238,18 @@ static void readSound(JsonObjectConst doc, SeqSound& snd, BeatMeta* meta) {
     snd.samplePitch = (int8_t)std::clamp<int>(doc["sample_pitch"] | 0, -kSamplePitchMax, kSamplePitchMax);
 }
 
+bool renameBeatJson(std::string& text, const std::string& name, const std::string& from, const std::string& to) {
+    JsonDocument doc;
+    if (deserializeJson(doc, text)) return false;
+    doc["name"] = name;
+    for (const char* key : {"kit", "bass", "pitch"}) {
+        const std::string path = doc[key] | "";
+        if (path.compare(0, from.size() + 1, from + "/") == 0) doc[key] = to + path.substr(from.size());
+    }
+    text.clear();
+    return !doc.overflowed() && serializeJson(doc, text) > 0;
+}
+
 bool parseBeatJson(const std::string& text, BeatData& beat, BeatMeta& meta, std::string* why) {
     JsonDocument doc;
     if (deserializeJson(doc, text)) {
@@ -321,24 +333,28 @@ bool writeSeqBin(std::FILE* f, const BeatData& beat) {
     std::memcpy(hdr, kSeqMagic, 4);
     hdr[4] = kSeqVersion;
     hdr[5] = kSeqs;
-    hdr[6] = kTracks;
+    hdr[6] = kTracks + 1;                    // the effects last: a Beat Flow from before them passes over
     if (std::fwrite(hdr, 1, sizeof hdr, f) != sizeof hdr) return false;
-    for (const Seq& s : beat.seqs) {
-        for (const EventList& list : s.tracks) {
-            uint8_t c[2];
-            put16(c, list.count);
-            if (std::fwrite(c, 1, 2, f) != 2) return false;
-            for (uint16_t i = 0; i < list.count; ++i) {
-                const Event& e = list.ev[i];
-                uint8_t b[8];
-                put16(b, e.tick);
-                b[2] = e.id;
-                b[3] = e.vel;
-                put16(b + 4, e.len);
-                put16(b + 6, 0);
-                if (std::fwrite(b, 1, 8, f) != 8) return false;
-            }
+    auto writeList = [f](const auto& list) {
+        uint8_t c[2];
+        put16(c, list.count);
+        if (std::fwrite(c, 1, 2, f) != 2) return false;
+        for (uint16_t i = 0; i < list.count; ++i) {
+            const Event& e = list.ev[i];
+            uint8_t b[8];
+            put16(b, e.tick);
+            b[2] = e.id;
+            b[3] = e.vel;
+            put16(b + 4, e.len);
+            put16(b + 6, 0);
+            if (std::fwrite(b, 1, 8, f) != 8) return false;
         }
+        return true;
+    };
+    for (const Seq& s : beat.seqs) {
+        for (const EventList& list : s.tracks)
+            if (!writeList(list)) return false;
+        if (!writeList(s.fx)) return false;
     }
     return true;
 }
@@ -347,26 +363,37 @@ bool readSeqBin(std::FILE* f, BeatData& beat) {
     uint8_t hdr[8];
     if (std::fread(hdr, 1, sizeof hdr, f) != sizeof hdr || std::memcmp(hdr, kSeqMagic, 4) || hdr[4] != kSeqVersion)
         return false;
-    const int seqs = std::min<int>(hdr[5], kSeqs), tracks = std::min<int>(hdr[6], kTracks);
+    auto readList = [f](auto* list) {
+        uint8_t c[2];
+        if (std::fread(c, 1, 2, f) != 2) return false;
+        const uint16_t n = get16(c);
+        if (list) list->clear();
+        for (uint16_t i = 0; i < n; ++i) {
+            uint8_t b[8];
+            if (std::fread(b, 1, 8, f) != 8) return false;
+            if (!list || list->count >= list->kMax) continue;
+            Event& e = list->ev[list->count++];
+            e.tick = get16(b);
+            e.id = b[2];
+            e.vel = b[3];
+            e.len = get16(b + 4);
+            e.flags = 0;
+        }
+        return true;
+    };
+    for (Seq& s : beat.seqs) s.fx.clear();
     for (int s = 0; s < hdr[5]; ++s) {
         for (int t = 0; t < hdr[6]; ++t) {
-            uint8_t c[2];
-            if (std::fread(c, 1, 2, f) != 2) return false;
-            const uint16_t n = get16(c);
-            EventList* list = s < seqs && t < tracks ? &beat.seqs[s].tracks[t] : nullptr;
-            if (list) list->clear();
-            for (uint16_t i = 0; i < n; ++i) {
-                uint8_t b[8];
-                if (std::fread(b, 1, 8, f) != 8) return false;
-                if (!list || list->count >= kMaxEvents) continue;
-                Event& e = list->ev[list->count++];
-                e.tick = get16(b);
-                e.id = b[2];
-                e.vel = b[3];
-                e.len = get16(b + 4);
-                e.flags = 0;
-            }
+            Seq* seq = s < kSeqs ? &beat.seqs[s] : nullptr;
+            const bool ok = seq && t == kFxLane ? readList(&seq->fx) : readList(seq && t < kTracks ? &seq->tracks[t] : nullptr);
+            if (!ok) return false;
         }
+        if (s >= kSeqs) continue;
+        FxList& fx = beat.seqs[s].fx;        // an effect this one does not know is none
+        uint16_t kept = 0;
+        for (uint16_t i = 0; i < fx.count; ++i)
+            if (fx.ev[i].id < kMasterFxCount) fx.ev[kept++] = fx.ev[i];
+        fx.count = kept;
     }
     return true;
 }

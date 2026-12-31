@@ -110,6 +110,9 @@ public:
     /// @p quiet: an autosave, which only speaks when it fails.
     void save(const BeatMeta& meta, bool quiet = false);
     void openBeat(const std::string& folder);
+    /// The beat in @p folder, on the card as it is on screen, is called @p name from now on: its
+    /// folder too, so it is opened again from there. As it was when that cannot be done.
+    void renameBeat(const std::string& folder, const std::string& name);
     void exportBeat(const BeatMeta& meta, uint8_t seq);
     /// MIX → FREEZE: @p track of sequence @p seq to audio; the result comes
     /// back in View::frozen (the screen hands it to the engine).
@@ -211,7 +214,8 @@ private:
     void doClearSample();
     void listBeat(const std::string& folder);
     void doSave(const BeatMeta& meta, bool quiet);
-    bool doOpen(const std::string& folder);
+    bool doOpen(const std::string& folder, const char* did = "opened ");
+    void doRename(const std::string& folder, const std::string& name);
     void doExport(const BeatMeta& meta, uint8_t seq);
     void doFreeze(const BeatMeta& meta, uint8_t track, uint8_t seq);
     void doRelease();
@@ -267,7 +271,7 @@ private:
     Tone     reqTryTone_;
     uint8_t  reqTrySeq_ = 0;
     int      reqTry_ = -1;              ///< the slice to try, -1: the trial is over
-    std::string reqSample_, reqFolder_, reqBrowse_, reqNotes_[2];
+    std::string reqSample_, reqFolder_, reqName_, reqBrowse_, reqNotes_[2];
     bool reqSampleMic_ = false, reqNoteTake_[2] = {}, reqNoteMic_[2] = {};
     const char* micNote_ = "";         ///< said after the last take's name
     std::unique_ptr<MicRoom> room_;     ///< the mics' noise, for a take with no quiet in it

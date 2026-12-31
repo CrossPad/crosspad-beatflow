@@ -15,6 +15,7 @@ constexpr uint16_t kTicksBar   = kPpq * 4;
 constexpr int      kSeqs       = 8;       ///< A..H
 constexpr int      kTracks     = 4;
 constexpr int      kMaxEvents  = 512;     ///< a track of a sequence
+constexpr int      kMaxFxEvents = 128;    ///< effects performed in a sequence
 constexpr int      kPads       = 16;
 constexpr uint16_t kStepTicks  = kPpq / 4;   ///< a step of the grid: a sixteenth
 constexpr int      kChainMax   = 32;
@@ -22,6 +23,8 @@ constexpr uint8_t  kMaxBars    = 8;
 
 /// In the file's order: a beat from before PITCH has the first three.
 enum Track : uint8_t { kDrums = 0, kSample = 1, kBass = 2, kPitch = 3 };
+/// Where a track is asked for: the effects performed on the whole beat (MasterFx), which are recorded as a track is.
+constexpr uint8_t kFxLane = kTracks;
 /// The tracks played as notes, held as long as the pad is.
 constexpr bool isMelodic(uint8_t track) { return track == kBass || track == kPitch; }
 
@@ -37,9 +40,10 @@ struct Event {
 static_assert(sizeof(Event) == 8, "an event is 8 bytes");
 
 /// A track's events, sorted by tick.
-struct EventList {
+template <int kMost> struct EventsOf {
+    static constexpr int kMax = kMost;
     uint16_t count = 0;
-    Event    ev[kMaxEvents];
+    Event    ev[kMost];
 
     void clear() { count = 0; }
     /// How many stand before @p tick.
@@ -50,7 +54,7 @@ struct EventList {
     }
     /// In tick order, after the events already on its tick. False when full.
     bool insert(const Event& e) {
-        if (count >= kMaxEvents) return false;
+        if (count >= kMost) return false;
         uint16_t at = count;
         while (at > 0 && ev[at - 1].tick > e.tick) --at;
         std::memmove(&ev[at + 1], &ev[at], (count - at) * sizeof(Event));
@@ -81,11 +85,33 @@ struct EventList {
     }
 };
 
+using EventList = EventsOf<kMaxEvents>;
+/// The effects held: id a MasterFx, vel the AMOUNT it had, len how long.
+using FxList = EventsOf<kMaxFxEvents>;
+
 struct Seq {
     char      name[12] = {};
     uint8_t   bars     = 2;          ///< 1, 2, 4 or 8
     bool      used     = false;
     EventList tracks[kTracks];
+    FxList    fx;
+
+    /// @p f on the events of @p track, kFxLane among them.
+    template <class F> void with(uint8_t track, F&& f) {
+        if (track < kTracks) f(tracks[track]);
+        else f(fx);
+    }
+    template <class F> void each(F&& f) {
+        for (auto& t : tracks) f(t);
+        f(fx);
+    }
+    /// The effects it plays anywhere, a bit each.
+    uint16_t fxUsed() const {
+        uint16_t used = 0;
+        for (uint16_t i = 0; i < fx.count; ++i)
+            if (fx.ev[i].tick < lengthTicks()) used |= (uint16_t)(1u << fx.ev[i].id);
+        return used;
+    }
 
     static constexpr bool validBars(int b) { return b == 1 || b == 2 || b == 4 || b == kMaxBars; }
     /// Twice as long, the loop's notes in both halves; false at kMaxBars, or
@@ -94,12 +120,12 @@ struct Seq {
         if (bars * 2 > kMaxBars) return false;
         for (const auto& t : tracks)
             if (t.before((uint16_t)lengthTicks()) * 2 > kMaxEvents) return false;
-        return true;
+        return fx.before((uint16_t)lengthTicks()) * 2 <= kMaxFxEvents;
     }
     bool doubleUp() {
         if (!canDouble()) return false;
         const uint16_t len = (uint16_t)lengthTicks();
-        for (auto& t : tracks) {
+        each([len](auto& t) {
             const uint16_t n = t.before(len);      // what a longer loop left past the end goes
             for (uint16_t i = 0; i < n; ++i) {
                 t.ev[n + i] = t.ev[i];
@@ -107,7 +133,7 @@ struct Seq {
                 t.ev[n + i].flags = 0;
             }
             t.count = (uint16_t)(2 * n);
-        }
+        });
         bars = (uint8_t)(bars * 2);
         return true;
     }
@@ -115,7 +141,7 @@ struct Seq {
     bool empty() const {
         for (const auto& t : tracks)
             if (t.count) return false;
-        return true;
+        return !fx.count;
     }
 };
 

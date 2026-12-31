@@ -19,11 +19,11 @@ firmware kit.
   quantize, swing, steps on the pads or with the encoder, note repeat, a count-in. Each
   sequence has its own FX, EDIT, pad mix and EQ.
 - **MIX:** faders, a 3-band EQ a track, a pad mixer, a MASTER and sixteen
-  effects held on the pads.
+  effects held on the pads, which REC puts into the sequence.
 - **REC:** line, mics or USB; takes from the mics are cleaned.
 
 A beat saves itself to `/sdcard/BEATS` once the transport stops, and exports to
-WAV. The power button goes back to the main firmware.
+WAV; MENU, Beat name renames it. The power button goes back to the main firmware.
 
 How it works inside:
 [docs/subsystems/beatflow.md](https://github.com/CrossPad/platform-idf/blob/main/docs/subsystems/beatflow.md)

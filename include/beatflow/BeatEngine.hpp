@@ -109,7 +109,7 @@ public:
     // ── readers (any thread) ─────────────────────────────────────────────
     struct Status {
         bool    playing  = false;
-        int8_t  rec      = -1;      ///< the track recording, -1 none
+        int8_t  rec      = -1;      ///< the track recording (kFxLane: the effects), -1 none
         uint8_t current  = 0;       ///< the sequence playing (or edited, stopped)
         int8_t  queued   = -1;
         uint8_t chainPos = 0;
@@ -155,6 +155,11 @@ public:
     /// ... the sequence it plays, and whether what it triggers is a finger's hit.
     uint8_t current() const { return cur_; }
     bool    hitting() const { return hitting_; }
+    /// The render's, before each block: the effects held by hand (a MasterFx a
+    /// bit) at @p amount. While kFxLane records they go into the sequence.
+    void holdFx(uint16_t held, uint8_t amount);
+    /// ... after it: those the sequence holds, and the AMOUNT of the last begun.
+    uint16_t sequencedFx(uint8_t& amount) const;
 
 private:
     /// A pass recorded or a step set; with @c removed a step taken out; with
@@ -172,6 +177,9 @@ private:
     void endPass();
     void pushUndo(const UndoEntry& u);
     void forget(uint8_t seq, uint8_t track = 0xFF);
+    /// The effects held while they are recorded end at @p end, a tick of the sequence.
+    [[gnu::cold]] void closeFx(uint32_t end);
+    [[gnu::cold]] void recordFx(uint8_t fx, uint32_t end);
     /// Into the pass under way.
     void record(uint8_t track, const Event& e);
     [[gnu::cold]] void setStep(uint8_t track, const Event& ev);
@@ -230,6 +238,10 @@ private:
     Event    pool_[kUndoPool];
     uint16_t poolUsed_ = 0;
     const FrozenAudio* frozen_[kTracks] = {};
+    // The effects being recorded: which, since what tick, at what AMOUNT.
+    uint16_t fxDown_ = 0;
+    uint16_t fxFrom_[16] = {};
+    uint8_t  fxAmount_[16] = {};
 
     // Rings.
     Hit hits_[kHitRing];

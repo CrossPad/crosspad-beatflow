@@ -30,6 +30,8 @@ public:
     /// The render's thread (or before it runs).
     void setRate(uint32_t rate);
     uint32_t rate() const { return rate_; }
+    /// Before the render runs: without the effects the sequence holds (a track alone, for a freeze).
+    void leaveFxOut() { seqFx_ = false; }
     /// Any thread: a track's level, 0..1.
     void setLevel(uint8_t track, float level);
     float level(uint8_t track) const { return track < kTracks ? level_[track].load(std::memory_order_relaxed) : 0.0f; }
@@ -83,6 +85,7 @@ private:
     BeatEngine& e_;
     StudioSampler  s_;
     MasterBus   m_;
+    bool        seqFx_ = true;
     uint32_t    idle_ = 0;              ///< the effects' clock while the beat is stopped
     Piece       pieces_[kPieces];
     int         pieceCount_ = 0;

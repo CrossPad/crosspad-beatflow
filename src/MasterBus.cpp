@@ -30,15 +30,10 @@ MasterBus::~MasterBus() {
     delete[] line_;
 }
 
-bool MasterBus::enableFx() {
-    if (past_ && line_) return true;
-    past_ = new (std::nothrow) int16_t[kRing * 2]();
-    line_ = new (std::nothrow) int16_t[kRing * 2]();
-    if (past_ && line_) return true;
-    delete[] past_;
-    delete[] line_;
-    past_ = line_ = nullptr;
-    return false;
+bool MasterBus::enableFx(uint16_t which) {
+    if (!past_ && (which & (kLoops | bit(kFxTapeStop)))) past_ = new (std::nothrow) int16_t[kRing * 2]();
+    if (!line_ && (which & kEchoes)) line_ = new (std::nothrow) int16_t[kRing * 2]();
+    return (past_ || !(which & (kLoops | bit(kFxTapeStop)))) && (line_ || !(which & kEchoes));
 }
 
 void MasterBus::set(const MasterSettings& s) {
@@ -53,7 +48,9 @@ void MasterBus::holdFx(uint8_t fx, bool on) {
 }
 
 void MasterBus::process(float* io, uint32_t frames, uint32_t beat, uint32_t pos) {
-    const uint16_t held = fx();
+    const uint16_t live = fx(), held = live | seq_;
+    if (held) amt_ = (float)(live ? amount() : seqAmount_) / 100.0f;      // what rings on keeps its own
+    sounding_.store(held, std::memory_order_relaxed);
     beat = std::max<uint32_t>(beat, 64);
     if (held || was_ || wet_ > 0.001f || cut_ < 0.999f || gate_ < 0.999f) {
         performance(io, frames, beat, pos, held);
@@ -72,7 +69,7 @@ void MasterBus::process(float* io, uint32_t frames, uint32_t beat, uint32_t pos)
 }
 
 void MasterBus::performance(float* io, uint32_t frames, uint32_t beat, uint32_t pos, uint16_t held) {
-    const float amt = (float)amount_.load(std::memory_order_relaxed) / 100.0f;
+    const float amt = amt_;
     const uint16_t loops = past_ ? held & kLoops : 0;
     const bool tape = past_ && (held & bit(kFxTapeStop)) && !loops;
     if (loops && !(was_ & kLoops)) {          // what was just heard, over and over
@@ -170,7 +167,7 @@ void MasterBus::performance(float* io, uint32_t frames, uint32_t beat, uint32_t 
  * goes in; what is in rings on after it. */
 void MasterBus::echo(float* io, uint32_t frames, uint32_t beat, uint16_t held) {
     const bool dub = held & bit(kFxDub), in = held & (bit(kFxEcho) | bit(kFxDub));
-    const float amt = (float)amount_.load(std::memory_order_relaxed) / 100.0f;
+    const float amt = amt_;
     const uint32_t d = std::min<uint32_t>(beat * 3 / 4, kRing - 1);
     const float fb = dub ? 0.72f + 0.16f * amt : 0.35f + 0.3f * amt, send = in ? 0.4f + 0.5f * amt : 0.0f;
     const float lp = dub ? 0.16f : 0.5f;

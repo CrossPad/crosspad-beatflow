@@ -9,6 +9,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include "beatflow/BeatPlayer.hpp"
+#include <algorithm>
+#include <array>
 #include <memory>
 #include <string>
 #include <vector>
@@ -156,6 +158,29 @@ TEST_CASE("BeatFile: a beat comes back as it was saved", "[beatflow]") {
     REQUIRE(b->seqs[0].tracks[kPitch].count == 1);
     CHECK(b->seqs[0].tracks[kPitch].ev[0].id == 63);
     CHECK(beatFolderName("my beat 2!") == "MY_BEAT_2");
+}
+
+TEST_CASE("BeatFile: a beat renamed keeps all but its name and where its own files are", "[beatflow]") {
+    std::unique_ptr<BeatData> b(new BeatData()), r(new BeatData());
+    BeatMeta m, n;
+    m.name = "BEAT 15";
+    m.kit = "/crosspad/drums/A/kit.json";
+    m.bass = "/sd/BEATS/BEAT_15/export_01.wav";
+    m.pitch = "/sd/BEATS/BEAT_150/export_01.wav";
+    m.level[1] = 33;
+    b->bpm = 91.5f;
+    const std::string before = beatJson(*b, m);
+    std::string text = before;
+    REQUIRE(renameBeatJson(text, "Night \"2\"", "/sd/BEATS/BEAT_15", "/sd/BEATS/NIGHT_2"));
+    REQUIRE(parseBeatJson(text, *r, n));
+    CHECK(n.name == "Night \"2\"");
+    CHECK(n.bass == "/sd/BEATS/NIGHT_2/export_01.wav");
+    CHECK(n.pitch == m.pitch);
+    n.name = m.name;
+    n.bass = m.bass;
+    CHECK(beatJson(*r, n) == before);
+    text = "{";
+    CHECK(!renameBeatJson(text, "X", "/a", "/b"));
 }
 
 TEST_CASE("BeatFile: a beat of three tracks opens with PITCH empty", "[beatflow]") {
@@ -493,4 +518,109 @@ TEST_CASE("SPACE: only the slice that sends rings, over the next one too, live, 
     }
     CHECK(off < 0.002);
     std::free(const_cast<int16_t*>(fz.pcm));
+}
+
+TEST_CASE("BeatFile: the effects of a sequence come back, a file from before them has none", "[beatflow]") {
+    auto a = std::make_unique<BeatData>(), b = std::make_unique<BeatData>();
+    a->seqs[1].tracks[kPitch].insert(Event{24, 63, 80, 96, 0});
+    a->seqs[1].fx.insert(Event{96, kFxStutter8, 70, 48, 0});
+    a->seqs[7].fx.insert(Event{0, kFxDub, 0, 384, 0});
+    a->seqs[7].fx.insert(Event{10, 40, 0, 384, 0});           // of a Beat Flow to come
+    const std::string path = tmpPath("bf_fx.bin");
+    std::FILE* f = std::fopen(path.c_str(), "wb+");
+    REQUIRE(f);
+    REQUIRE(writeSeqBin(f, *a));
+    std::rewind(f);
+    b->seqs[4].fx.insert(Event{0, 1, 1, 1, 0});
+    REQUIRE(readSeqBin(f, *b));
+    std::fclose(f);
+    REQUIRE(b->seqs[1].fx.count == 1);
+    const Event& e = b->seqs[1].fx.ev[0];
+    CHECK((e.tick == 96 && e.id == kFxStutter8 && e.vel == 70 && e.len == 48));
+    CHECK(b->seqs[1].tracks[kPitch].count == 1);
+    CHECK(b->seqs[4].fx.count == 0);
+    CHECK(b->seqs[7].fx.count == 1);
+    // Four lists a sequence: as 0.12 wrote it.
+    f = std::fopen(path.c_str(), "wb+");
+    REQUIRE(f);
+    const uint8_t hdr[8] = {'B', 'F', 'S', 'Q', 1, kSeqs, 4, 0};
+    std::fwrite(hdr, 1, 8, f);
+    for (int i = 0; i < kSeqs * 4; ++i) {
+        const uint8_t one[10] = {1, 0, 24, 0, (uint8_t)(i % 4), 100, 0, 0, 0, 0};
+        std::fwrite(one, 1, 10, f);
+    }
+    std::rewind(f);
+    REQUIRE(readSeqBin(f, *b));
+    std::fclose(f);
+    for (const Seq& s : b->seqs) {
+        CHECK(s.fx.count == 0);
+        for (int t = 0; t < kTracks; ++t) CHECK((s.tracks[t].count == 1 && s.tracks[t].ev[0].id == t));
+    }
+}
+
+TEST_CASE("Export: the effects of the sequence are in it, not in a freeze", "[beatflow]") {
+    StudioRig rig;
+    rig.src.rate = 48000;
+    TrackSounds drums;
+    drums.store = &rig.store[kDrums];
+    drums.pad[0] = rig.pad(kDrums, 0, rig.sound(std::vector<int16_t>(100, 16000)), 0, 0);
+    auto beat = std::make_unique<BeatData>();
+    beat->bpm = 120.0f;                               // a tick: 250 frames at 48 kHz
+    beat->seqs[0].used = true;
+    beat->seqs[0].bars = 1;
+    for (uint16_t t : {0, 96, 192, 288}) beat->seqs[0].tracks[kDrums].insert(Event{t, 0, 127, 0, 0});
+    beat->seqs[0].fx.insert(Event{84, kFxCut, 60, 24, 0});    // beat two is silent
+    ExportJob job;
+    job.beat = beat.get();
+    job.sounds[kDrums] = &drums;
+    job.pool = &rig.pool;
+    job.level[kDrums] = 1.0f;
+    job.master.on = false;
+    job.rate = 48000;
+    auto peaks = [](const int16_t* pcm) {
+        std::array<int, 4> most{};
+        for (int i = 0; i < 96000; ++i) most[(size_t)(i / 24000)] = std::max<int>(most[(size_t)(i / 24000)], std::abs(pcm[2 * i]));
+        return most;
+    };
+    const std::string path = tmpPath("bf_fx.wav");
+    std::string why;
+    REQUIRE(exportBeat(job, path.c_str(), nullptr, nullptr, &why));
+    std::vector<int16_t> wav(96000 * 2);
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    REQUIRE(f);
+    std::fseek(f, 44, SEEK_SET);
+    REQUIRE(std::fread(wav.data(), 2, wav.size(), f) == wav.size());
+    std::fclose(f);
+    auto p = peaks(wav.data());
+    CHECK(p[0] > 8000);
+    CHECK(p[1] < 100);
+    CHECK(p[2] > 8000);
+    CHECK(p[3] > 8000);
+    FrozenAudio fz;
+    REQUIRE(renderFreeze(job, kDrums, fz, Allocator{std::malloc, std::free}, &why));
+    p = peaks(fz.pcm);
+    CHECK(p[1] > 8000);
+    std::free(const_cast<int16_t*>(fz.pcm));
+    // One that looks back has its memory there too, and an echo time to ring.
+    beat->seqs[0].fx.insert(Event{150, kFxEcho, 60, 90, 0});
+    beat->seqs[0].fx.insert(Event{288, kFxStutter16, 60, 96, 0});
+    CHECK(exportFrames(job) == 96000 + 4 * 48000);
+    REQUIRE(exportBeat(job, path.c_str(), nullptr, nullptr, &why));
+    // DUB into the loop's end rings longer, and goes out: it is not cut.
+    beat->seqs[0].fx.insert(Event{288, kFxDub, 100, 96, 0});
+    CHECK(exportFrames(job) == 96000 + 8 * 48000);
+    REQUIRE(exportBeat(job, path.c_str(), nullptr, nullptr, &why));
+    f = std::fopen(path.c_str(), "rb");
+    REQUIRE(f);
+    auto loudest = [&](uint32_t from, uint32_t frames) {
+        std::vector<int16_t> w((size_t)frames * 2);
+        std::fseek(f, 44 + (long)from * 4, SEEK_SET);
+        REQUIRE(std::fread(w.data(), 2, w.size(), f) == w.size());
+        int most = 0;
+        for (int16_t v : w) most = std::max<int>(most, std::abs(v));
+        return most;
+    };
+    CHECK(loudest(96000 + 4 * 48000, 48000) > 20);
+    CHECK(loudest(96000 + 8 * 48000 - 480, 480) < 4);
+    std::fclose(f);
 }

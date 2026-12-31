@@ -53,6 +53,12 @@ template <class Copy> void steady(const std::atomic<uint32_t>& gen, Copy&& copy)
     }
 }
 
+void clearFlags(Seq& seq, uint16_t which = 0xFFFF) {
+    seq.each([which](auto& list) {
+        for (uint16_t i = 0; i < list.count; ++i) list.ev[i].flags &= (uint16_t)~which;
+    });
+}
+
 } // namespace
 
 BeatEngine::BeatEngine() {
@@ -248,9 +254,9 @@ void BeatEngine::countIn(uint32_t n, uint32_t done) {
 }
 
 void BeatEngine::loopEnd() {
+    closeFx(beat_.seqs[cur_].lengthTicks());     // one held on goes on from the start of the next pass
     beginWrite();
-    for (auto& list : beat_.seqs[cur_].tracks)
-        for (uint16_t i = 0; i < list.count; ++i) list.ev[i].flags &= (uint16_t)~kOwnFlags;
+    clearFlags(beat_.seqs[cur_], kOwnFlags);
     endWrite();
     if (rec_ >= 0) endPass();
     uint8_t next = cur_;
@@ -300,7 +306,8 @@ void BeatEngine::forget(uint8_t seq, uint8_t track) {
 void BeatEngine::record(uint8_t track, const Event& e) {
     thaw(cur_, track);
     beginWrite();
-    const bool ok = beat_.seqs[cur_].tracks[track].insert(e);
+    bool ok = false;
+    beat_.seqs[cur_].with(track, [&](auto& list) { ok = list.insert(e); });
     beat_.seqs[cur_].used = true;
     endWrite();
     ++edits_;
@@ -308,6 +315,65 @@ void BeatEngine::record(uint8_t track, const Event& e) {
         pool_[poolUsed_++] = Event{e.tick, e.id, e.vel, e.len, 0};
         passHits_ = true;
     }
+}
+
+// ── the effects performed ────────────────────────────────────────────────
+
+void BeatEngine::holdFx(uint16_t held, uint8_t amount) {
+    if (!playing_ || lead_ || rec_ != (int8_t)kFxLane) return;       // what was held has been closed with the pass
+    const uint16_t now = nowTick();
+    for (uint8_t fx = 0; fx < 16; ++fx) {
+        const uint16_t b = (uint16_t)(1u << fx);
+        if (held & ~fxDown_ & b) {
+            fxFrom_[fx] = now;
+            fxAmount_[fx] = amount;
+        } else if (fxDown_ & ~held & b) {
+            recordFx(fx, now);
+        }
+    }
+    fxDown_ = held;
+}
+
+void BeatEngine::closeFx(uint32_t end) {
+    for (uint8_t fx = 0; fxDown_; ++fx, fxDown_ >>= 1)
+        if (fxDown_ & 1u) recordFx(fx, end);
+}
+
+/* From line to line of the grid, one at least. One begun just before the
+ * loop's end was meant for the one, as a hit is. */
+void BeatEngine::recordFx(uint8_t fx, uint32_t end) {
+    const uint32_t len = beat_.seqs[cur_].lengthTicks(), q = quantTicks(beat_.quant), least = q ? q : kPpq / 8;
+    uint32_t from = fxFrom_[fx];
+    const bool through = end >= len;             // still held: the next pass has it from its start
+    if (q) {
+        from = (from + q / 2) / q * q;
+        end = (end + q / 2) / q * q;
+    }
+    if (from >= len) {
+        if (through) return;
+        from = end = 0;
+    }
+    end = std::min(std::max(end, from + least), len);
+    const FxList& list = beat_.seqs[cur_].fx;
+    for (uint16_t i = 0; i < list.count; ++i) {  // held through every pass: it is there already
+        const Event& e = list.ev[i];
+        if (e.id == fx && e.vel == fxAmount_[fx] && e.tick <= from && (uint32_t)e.tick + e.len >= end) return;
+    }
+    record(kFxLane, Event{(uint16_t)from, fx, fxAmount_[fx], (uint16_t)(end - from), kFresh});
+}
+
+uint16_t BeatEngine::sequencedFx(uint8_t& amount) const {
+    if (!playing_ || lead_) return 0;
+    const FxList& list = beat_.seqs[cur_].fx;
+    const uint32_t now = nowTick();
+    uint16_t held = 0;
+    for (uint16_t i = 0; i < list.count && list.ev[i].tick <= now; ++i) {
+        const Event& e = list.ev[i];
+        if (e.flags & kFresh || now >= (uint32_t)e.tick + e.len) continue;
+        held |= (uint16_t)(1u << e.id);
+        amount = e.vel;
+    }
+    return held;
 }
 
 /* A step is every hit of the pad inside its sixteenth. */
@@ -346,6 +412,7 @@ void BeatEngine::setStep(uint8_t track, const Event& ev) {
 
 /* The pass under way, if it recorded anything, becomes one undo step. */
 void BeatEngine::endPass() {
+    closeFx(nowTick());
     if (passHits_ && poolUsed_ > passFirst_)
         pushUndo(UndoEntry{cur_, (uint8_t)rec_, passFirst_, (uint16_t)(poolUsed_ - passFirst_), 0});
     passHits_ = false;
@@ -431,10 +498,6 @@ void BeatEngine::releaseHeld(uint8_t track, uint32_t offset) {
 }
 
 void BeatEngine::runCmd(const Cmd& c) {
-    auto clearFlags = [this] {
-        for (auto& list : beat_.seqs[cur_].tracks)
-            for (uint16_t i = 0; i < list.count; ++i) list.ev[i].flags &= (uint16_t)~kOwnFlags;
-    };
     switch (c.type) {
     case CmdType::SetBpm: case CmdType::SetSwing: case CmdType::SetQuant: case CmdType::NewSeq: case CmdType::CopySeq:
     case CmdType::SetBars: case CmdType::Rename: case CmdType::Undo: case CmdType::ClearPad: case CmdType::ClearTrack:
@@ -446,7 +509,7 @@ void BeatEngine::runCmd(const Cmd& c) {
     switch (c.type) {
     case CmdType::Play:
         if (playing_) break;
-        beginWrite(); clearFlags(); endWrite();
+        beginWrite(); clearFlags(beat_.seqs[cur_], kOwnFlags); endWrite();
         pos_ = 0;
         playing_ = true;
         if (chainOn_ && beat_.chainLen) {
@@ -463,11 +526,11 @@ void BeatEngine::runCmd(const Cmd& c) {
         queued_ = -1;
         repCount_ = 0;
         releaseHeld(0xFF, 0);
-        beginWrite(); clearFlags(); endWrite();
+        beginWrite(); clearFlags(beat_.seqs[cur_], kOwnFlags); endWrite();
         pos_ = 0;
         break;
     case CmdType::Record:
-        if (c.a >= kTracks) break;
+        if (c.a > kFxLane) break;
         if (rec_ == (int8_t)c.a && lead_) {       // again while it counts: not after all
             runCmd(Cmd{CmdType::Stop});
             break;
@@ -478,7 +541,7 @@ void BeatEngine::runCmd(const Cmd& c) {
         passHits_ = false;
         passFirst_ = poolUsed_;
         if (!playing_) {
-            beginWrite(); clearFlags(); endWrite();
+            beginWrite(); clearFlags(beat_.seqs[cur_], kOwnFlags); endWrite();
             pos_ = 0;
             playing_ = true;
             lead_ = tickToSample(kPpq) * 4u * countBars_;
@@ -515,8 +578,7 @@ void BeatEngine::runCmd(const Cmd& c) {
             beat_.seqs[s] = beat_.seqs[cur_];
             beat_.seqs[s].name[0] = 0;
             beat_.seqs[s].used = true;
-            for (auto& list : beat_.seqs[s].tracks)
-                for (uint16_t i = 0; i < list.count; ++i) list.ev[i].flags = 0;
+            clearFlags(beat_.seqs[s]);
             endWrite();
             if (playing_) queued_ = (int8_t)s;
             else cur_ = s;
@@ -530,8 +592,7 @@ void BeatEngine::runCmd(const Cmd& c) {
         beat_.seqs[c.b] = beat_.seqs[c.a];
         beat_.seqs[c.b].used = true;
         forget(c.b);
-        for (auto& list : beat_.seqs[c.b].tracks)
-            for (uint16_t i = 0; i < list.count; ++i) list.ev[i].flags = 0;
+        clearFlags(beat_.seqs[c.b]);
         endWrite();
         break;
     case CmdType::SetBars:
@@ -579,7 +640,7 @@ void BeatEngine::runCmd(const Cmd& c) {
                 thaw(seq, 0xFF);
                 beginWrite();
                 q.bars = u.bars;
-                for (auto& list : q.tracks) list.count = list.before((uint16_t)q.lengthTicks());
+                q.each([&q](auto& list) { list.count = list.before((uint16_t)q.lengthTicks()); });
                 endWrite();
                 if (seq == cur_ && pos_ >= loopSamples()) pos_ -= loopSamples();
                 break;
@@ -589,22 +650,23 @@ void BeatEngine::runCmd(const Cmd& c) {
         }
         thaw(seq, track);
         beginWrite();
-        EventList& list = beat_.seqs[seq].tracks[track];
-        for (uint16_t i = 0; i < count; ++i) {
-            const Event& p = pool_[first + i];
-            if (removed) { list.insert(p); continue; }
-            // Its velocity or length may have been turned since.
-            int at = -1;
-            for (uint16_t k = 0; k < list.count; ++k) {
-                const Event& e = list.ev[k];
-                if (e.tick != p.tick || e.id != p.id) continue;
-                if (at < 0) at = k;
-                if (e.vel == p.vel && e.len == p.len) { at = k; break; }
+        beat_.seqs[seq].with(track, [&](auto& list) {
+            for (uint16_t i = 0; i < count; ++i) {
+                const Event& p = pool_[first + i];
+                if (removed) { list.insert(p); continue; }
+                // Its velocity or length may have been turned since.
+                int at = -1;
+                for (uint16_t k = 0; k < list.count; ++k) {
+                    const Event& e = list.ev[k];
+                    if (e.tick != p.tick || e.id != p.id) continue;
+                    if (at < 0) at = k;
+                    if (e.vel == p.vel && e.len == p.len) { at = k; break; }
+                }
+                if (at < 0) continue;
+                std::memmove(&list.ev[at], &list.ev[at + 1], (list.count - at - 1) * sizeof(Event));
+                --list.count;
             }
-            if (at < 0) continue;
-            std::memmove(&list.ev[at], &list.ev[at + 1], (list.count - at - 1) * sizeof(Event));
-            --list.count;
-        }
+        });
         endWrite();
         poolUsed_ = first;
         if (passFirst_ > poolUsed_) passFirst_ = poolUsed_;
@@ -619,7 +681,19 @@ void BeatEngine::runCmd(const Cmd& c) {
         forget(cur_, c.a);
         break;
     case CmdType::ClearTrack:
-        if (c.a >= kTracks) break;
+        if (c.a > kFxLane) break;
+        if (c.a == kFxLane) {            // a performance is not played again as easily as a pad: UNDO brings it back
+            if (rec_ >= 0) endPass();
+            FxList& list = beat_.seqs[cur_].fx;
+            const uint16_t first = poolUsed_;
+            for (uint16_t i = 0; i < list.count && poolUsed_ < kUndoPool; ++i) pool_[poolUsed_++] = list.ev[i];
+            beginWrite();
+            list.clear();
+            endWrite();
+            if (poolUsed_ > first) pushUndo(UndoEntry{cur_, kFxLane, first, (uint16_t)(poolUsed_ - first), 0, true});
+            passFirst_ = poolUsed_;
+            break;
+        }
         thaw(cur_, c.a);
         beginWrite();
         beat_.seqs[cur_].tracks[c.a].clear();
@@ -702,9 +776,7 @@ void BeatEngine::runCmd(const Cmd& c) {
             beat_.seqs[0].used = true;
         }
         ++loads_;
-        for (auto& seq : beat_.seqs)
-            for (auto& list : seq.tracks)
-                for (uint16_t i = 0; i < list.count; ++i) list.ev[i].flags = 0;
+        for (auto& seq : beat_.seqs) clearFlags(seq);
         endWrite();
         setSampleRate(sr_);
         cur_ = 0;
@@ -779,8 +851,7 @@ BeatEngine::Status BeatEngine::status() const {
 bool BeatEngine::readSeq(int s, Seq& out) const {
     if (s < 0 || s >= kSeqs) return false;
     steady(gen_, [&] { out = beat_.seqs[s]; });
-    for (auto& list : out.tracks)
-        for (uint16_t i = 0; i < list.count; ++i) list.ev[i].flags &= (uint16_t)~kOwnFlags;
+    clearFlags(out, kOwnFlags);
     return true;
 }
 
@@ -808,9 +879,7 @@ uint8_t BeatEngine::readChain(ChainStep* out) const {
 
 void BeatEngine::readBeat(BeatData& out) const {
     steady(gen_, [&] { out = beat_; });
-    for (auto& seq : out.seqs)
-        for (auto& list : seq.tracks)
-            for (uint16_t i = 0; i < list.count; ++i) list.ev[i].flags &= (uint16_t)~kOwnFlags;
+    for (auto& seq : out.seqs) clearFlags(seq, kOwnFlags);
 }
 
 } // namespace beatflow

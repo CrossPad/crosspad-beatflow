@@ -77,10 +77,10 @@ enum : uint32_t {
     kJobFreeze = 1u << 10, kJobRelease = 1u << 11, kJobPitch = 1u << 12, kJobPad = 1u << 13,
     kJobHand = 1u << 14, kJobBrowse = 1u << 15, kJobEdit = 1u << 16, kJobInspect = 1u << 17,
     kJobSlice = 1u << 18, kJobTone = 1u << 19, kJobTry = 1u << 20,
-    kJobSliceTone = 1u << 21, kJobCopy = 1u << 22,
+    kJobSliceTone = 1u << 21, kJobCopy = 1u << 22, kJobRename = 1u << 23,
 };
 /// What makes a slice being tried moot.
-constexpr uint32_t kEndsTrial = kJobTry | kJobTone | kJobSliceTone | kJobOpen | kJobSample | kJobClear;
+constexpr uint32_t kEndsTrial = kJobTry | kJobTone | kJobSliceTone | kJobOpen | kJobRename | kJobSample | kJobClear;
 
 uint32_t psramFreeBytes() {
 #if defined(ESP_PLATFORM)
@@ -647,6 +647,14 @@ void Worker::openBeat(const std::string& folder) {
     post(kJobOpen);
 }
 
+void Worker::renameBeat(const std::string& folder, const std::string& name) {
+    xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
+    reqFolder_ = folder;
+    reqName_ = name;
+    xSemaphoreGive((SemaphoreHandle_t)lock_);
+    post(kJobRename);
+}
+
 void Worker::exportBeat(const BeatMeta& meta, uint8_t seq) {
     xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
     reqMeta_ = meta;
@@ -768,7 +776,7 @@ void Worker::run() {
             const bool sampleMic = reqSampleMic_;
             const bool bassTake = reqNoteTake_[0], pitchTake = reqNoteTake_[1], bassMic = reqNoteMic_[0], pitchMic = reqNoteMic_[1];
             const std::string bassFile = reqNotes_[0], pitchFile = reqNotes_[1];
-            const std::string sample = reqSample_, folder = reqFolder_, browse = reqBrowse_;
+            const std::string sample = reqSample_, folder = reqFolder_, name = reqName_, browse = reqBrowse_;
             BeatMeta meta;
             if (jobs & (kJobSave | kJobExport | kJobFreeze)) meta = std::move(reqMeta_);
             const bool quiet = reqQuiet_;
@@ -779,9 +787,10 @@ void Worker::run() {
             for (const Copy& c : copies) doCopy(c);
             /* A beat opened brings its own sounds: what was asked before it is
              * moot, but for saving the one it takes the place of. */
-            if (jobs & kJobOpen) {
+            if (jobs & (kJobOpen | kJobRename)) {
                 if (jobs & kJobSave) doSave(meta, quiet);
-                doOpen(folder);
+                if (jobs & kJobOpen) doOpen(folder);
+                else doRename(folder, name);
                 if (jobs & kJobBrowse) doBrowse(browse);
                 continue;
             }
@@ -2325,7 +2334,47 @@ void Worker::doSave(const BeatMeta& in, bool quiet) {
     over(ok);
 }
 
-bool Worker::doOpen(const std::string& folder) {
+/* The sounds that play are read by their paths, so the folder's new name is
+ * told to all of them by opening the beat from there. */
+void Worker::doRename(const std::string& folder, const std::string& name) {
+    setBusy("renaming the beat");
+    crosspad::IFileSystem& fs = crosspad::getFileSystem();
+    const std::string to = beatsRoot() + "/" + beatFolderName(name), json = folder + "/beat.json";
+    const crosspad::FsStat there = lookFor(to);
+    if (there != crosspad::FsStat::Missing) {
+        done(there == crosspad::FsStat::Found ? beatFolderName(name) + " is on the card: another name" : "not renamed, check the card");
+        return;
+    }
+    std::string text;
+    if (!readText(beatFile(json), text) || !renameBeatJson(text, name, folder, to) || !writeText(json + ".part", text) || !swapIn(json)) {
+        done("not renamed, check the card");
+        return;
+    }
+    /* No file of it stays open under a name that another beat may get. */
+    src_.forget(folder);
+    forgetFiles(folder);
+    const bool moved = fs.rename(folder.c_str(), to.c_str());
+    forgetFiles(folder);                             // one a voice's tail opened meanwhile
+    if (!moved) {                                    // the name in beat.json gives way to the folder's
+        done("not renamed, check the card");
+        return;
+    }
+    if (!doOpen(to, "renamed: ")) {                  // nothing of the open beat was touched: it plays from where it was
+        fs.rename(to.c_str(), folder.c_str());
+        return;
+    }
+    const std::string was = folder.substr(folder.rfind('/') + 1);
+    xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
+    SharedList::List left;
+    for (const ListEntry& e : view_.beats)
+        if (e.name != was) left.push_back(e);
+    view_.beats.set(std::move(left));
+    ++view_.listsRev;
+    touch();
+    xSemaphoreGive((SemaphoreHandle_t)lock_);
+}
+
+bool Worker::doOpen(const std::string& folder, const char* did) {
     setBusy("opening the beat");
     std::string text, why;
     std::shared_ptr<BeatData> opened(new (std::nothrow) BeatData());
@@ -2424,7 +2473,7 @@ bool Worker::doOpen(const std::string& folder) {
     ++view_.openedRev;
     xSemaphoreGive((SemaphoreHandle_t)lock_);
     listBeat(folder);
-    done(!lost.empty() ? meta.name + lost : "opened " + meta.name + (missing ? " (some sounds are not on the card)" : ""));
+    done(!lost.empty() ? meta.name + lost : did + meta.name + (missing ? " (some sounds are not on the card)" : ""));
     return true;
 }
 

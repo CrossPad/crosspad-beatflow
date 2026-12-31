@@ -49,6 +49,10 @@ std::string beatJson(const BeatData& beat, const BeatMeta& meta);
 /// False (and @p why) on text that is not a beat; @p beat keeps its events.
 bool parseBeatJson(const std::string& text, BeatData& beat, BeatMeta& meta, std::string* why = nullptr);
 
+/// beat.json's @p text for the beat called @p name in folder @p to instead of @p from: sounds of
+/// its own folder are named where they go, the rest is as it was. False on text that is not JSON.
+bool renameBeatJson(std::string& text, const std::string& name, const std::string& from, const std::string& to);
+
 bool writeSeqBin(std::FILE* f, const BeatData& beat);
 /// Only the events: names and lengths come from beat.json.
 bool readSeqBin(std::FILE* f, BeatData& beat);

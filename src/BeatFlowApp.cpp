@@ -63,6 +63,7 @@
 #include "crosspad-gui/components/app_icon.h"
 #include "crosspad-gui/components/power_gesture.h"
 #include "crosspad-gui/components/status_bar.h"
+#include "crosspad-gui/components/ui_text_prompt.h"
 #include "crosspad-gui/fw/IFwViewService.h"
 #include "crosspad-gui/platform/GuiServices.h"
 #include "crosspad-gui/platform/IGuiPlatform.h"
@@ -237,7 +238,7 @@ enum class RecIn : uint8_t { Off, Recording, Waiting };
 enum class Picker : uint8_t { None, Kit, Bass, Pitch, Sample, Browse, Beat, Menu, Clear, Metro };
 enum class Confirm : uint8_t { None, NewBeat, Leave };
 /// What waits for the beat to be on the card.
-enum class After : uint8_t { None, NewBeat, Open, Leave };
+enum class After : uint8_t { None, NewBeat, Open, Leave, Rename };
 
 /// Something the encoder can stand on and a finger can touch.
 enum class Obj : uint8_t { Bpm, Sequence, Menu, Rec, Undo, Play, Metro, Battery, Name, Chip, Repeat, Item, Key, Tab };
@@ -325,6 +326,8 @@ struct Ui {
     bool saving = false;
     After after = After::None;
     std::string openNext;
+    std::string nameNext;        // After::Rename
+    int backTo = -1;             // the sequence to go back to once the beat renamed is open
     Worker::View view;
     BeatEngine::Status st;
     uint32_t seqGen = 0xFFFFFFFF;
@@ -1127,6 +1130,9 @@ bool repeatPlace() { return trackOf(s_ui->tab) >= 0 && !toning(); }
 
 /// SLICER's PITCH and VOL, the whole sample's, stand in the head beside CUT; VOL is the track's fader in MIX.
 constexpr uint8_t kChipPitch = 1, kChipVol = 2;
+/// MIX / EFFECTS: what is held there can be recorded into the sequence, and CLEAR takes it out.
+constexpr uint8_t kChipFxClear = 3;
+bool fxShown() { return s_ui->tab == kTabMix && s_ui->page == kPageFx; }
 bool pitchShown() { return s_ui->tab == kTabSample && sliceCount() && !editing() && !toning() && !gridding() && !s_ui->steps; }
 
 /// The pads' job on this tab.
@@ -1206,7 +1212,7 @@ Value valueOf(Ref r) {
         case Obj::Chip:
             if (r.i == kChipVol) return pitchShown() ? Value{u.meta.level[kSample], 0, 100, 2} : Value{};
             if (r.i == kChipPitch) return pitchShown() ? Value{snd().samplePitch, -kSamplePitchMax, kSamplePitchMax, 1} : Value{};
-            if (editing() || toning() || gridding()) return {};
+            if (r.i == kChipFxClear || editing() || toning() || gridding()) return {};
             if (u.steps) {
                 const Event* e = stepEvent();
                 return {e ? e->vel : u.stepVel, 1, 127, 3};
@@ -1453,7 +1459,19 @@ void runAfter() {
     const After a = u.after;
     u.after = After::None;
     if (a == After::NewBeat) newBeat();
-    else if (a == After::Open) s_worker->openBeat(u.openNext);
+    else if (a == After::Open) {
+        u.backTo = -1;
+        s_worker->openBeat(u.openNext);
+    }
+    else if (a == After::Rename) {
+        if (saveKey() != u.savedKey) {           // changed while it was saved
+            u.after = a;
+            saveBeat(true);
+            return;
+        }
+        u.backTo = u.st.current;
+        s_worker->renameBeat(u.view.folder, u.nameNext);
+    }
     else if (a == After::Leave) {
         std::printf("[BeatFlow] back to the other firmware\n");
         // true: the main firmware may be marked rolled back by an image flashed over it before
@@ -1470,6 +1488,53 @@ void saveThen(After a) {
     u.after = a;
     if (!beatUnsaved() || refused) runAfter();
     else saveBeat(true);
+}
+
+/// The beat on screen has a folder on the card.
+bool beatOnCard() {
+    const std::string& f = s_ui->view.folder;
+    return !f.empty() && f.substr(f.rfind('/') + 1) == beatFolderName(s_ui->meta.name);
+}
+
+/// The beat is called @p name from now on, and so is its folder.
+void nameBeat(std::string name) {
+    Ui& u = *s_ui;
+    while (!name.empty() && name.back() == ' ') name.pop_back();
+    name.erase(0, std::min(name.find_first_not_of(' '), name.size()));
+    if (std::none_of(name.begin(), name.end(), [](char c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'); })) {
+        toast("a name needs a letter or a digit");
+        return;
+    }
+    if (name == u.meta.name) return;
+    const std::string folder = beatFolderName(name);
+    const bool same = folder == beatFolderName(u.meta.name);
+    bool taken = folder == "SAMPLES";            // BEATS/SAMPLES is the user's sounds
+    for (const auto& b : u.view.beats) taken |= !same && b.name == folder;
+    if (taken) {
+        toast((folder + " is on the card: another name").c_str());
+        return;
+    }
+    if (same || (!u.saving && !beatOnCard())) {  // no folder to rename
+        u.meta.name = name;
+        if (beatOnCard() || beatUnsaved()) saveBeat(false);
+        else toast(("renamed: " + name).c_str());
+        return;
+    }
+    u.nameNext = name;
+    if (u.saving) u.after = After::Rename;       // goes on once it is over
+    else {
+        u.after = After::Rename;
+        runAfter();
+    }
+}
+
+/// The keyboard with the beat's name. It stops: its card is written, and it is opened again.
+void askName() {
+    closeOverlay();
+    if (s_ui->recIn != RecIn::Off) { toast("stop the recording first"); return; }
+    cmd(CmdType::Stop);
+    crosspad_gui::ui_text_prompt("NAME OF THE BEAT", s_ui->meta.name.c_str(), crosspad_gui::UI_TEXT_REQUIRED, 24,
+                                 [](bool ok, const char* text, void*) { if (ok) nameBeat(text); }, nullptr);
 }
 
 /// Every tick: a save that is over, and one that is due -- with the transport
@@ -1489,8 +1554,9 @@ void autosave() {
         if (u.after != After::None) {
             if (u.view.saveOk) runAfter();
             else {
+                const bool naming = u.after == After::Rename;
                 u.after = After::None;
-                toast("not saved! again to drop the beat");
+                toast(naming ? "not saved, so not renamed: check the card" : "not saved! again to drop the beat");
             }
         }
     }
@@ -1755,11 +1821,11 @@ void chooseSeq(uint8_t s) {
 
 void nextBars() { cmd(CmdType::SetBars, s_ui->st.current, (uint8_t)(s_ui->st.bars >= kMaxBars ? 1 : s_ui->st.bars * 2)); }
 
-/// REC on the bar: the tab's track, on REC's tab a take, elsewhere the last track.
+/// REC on the bar: the tab's track, on REC's tab a take, on MIX / EFFECTS what is held there, elsewhere the last track.
 void barRec() {
     Ui& u = *s_ui;
     if (u.tab == kTabRec) { recClick(); return; }
-    const int own = trackOf(u.tab);
+    const int own = fxShown() ? (int)kFxLane : trackOf(u.tab);
     if (u.handCut) startHandCut();
     if (toning()) closeTone(false);              // the pads play again
     leaveGrid();
@@ -1802,7 +1868,11 @@ void act(Ref r) {
             }
             break;
         case Obj::Chip:
-            if (editing()) hearEdit();
+            if (r.i == kChipFxClear) {
+                if (!fxShown()) break;
+                if (s_seq->fx.count) cmd(CmdType::ClearTrack, kFxLane);
+                toast(s_seq->fx.count ? "effects of this sequence cleared   (UNDO: back)" : "none recorded: REC, then hold pads");
+            } else if (editing()) hearEdit();
             else if (toning()) hearTone();
             else if (gridding()) nextStepBar();
             else if (u.tab == kTabSeq) nextBars();
@@ -1902,7 +1972,7 @@ void takeDone(const crosspad::RecStatus& rs) {
 /* The device's quick settings are the drawer's fields and calls, so both
  * firmwares keep one set of values: Out 1 is codec 1, Out 2 codec 0 with the
  * speakers on it, whose own is only the STM's amp gate. */
-enum SettingRow : int { kSetSave, kSetNew, kSetOpen, kSetExport, kSetRename, kSetMetronome, kSetOut1, kSetOut2, kSetSpeaker,
+enum SettingRow : int { kSetSave, kSetNew, kSetOpen, kSetName, kSetExport, kSetRename, kSetMetronome, kSetOut1, kSetOut2, kSetSpeaker,
                         kSetPads, kSetScreen, kSetUsb, kSetLeave, kSettingRows };
 bool s_settingEdit = false;
 
@@ -1979,6 +2049,7 @@ std::string settingText(int i) {
         case kSetSave: return "Save now";
         case kSetNew: return "New beat";
         case kSetOpen: return "Open a beat";
+        case kSetName: return "Beat name: " + s_ui->meta.name;
         case kSetExport: return "Export to WAV";
         case kSetRename: std::snprintf(b, sizeof b, "Name of sequence %c: %s", 'A' + st.current, s_seq->name[0] ? s_seq->name : "-"); break;
         case kSetUsb: std::snprintf(b, sizeof b, "USB: %s", usbAudioOn() ? "MIDI + AUDIO" : "MIDI + SERIAL"); break;
@@ -2033,6 +2104,7 @@ void settingChosen(int i) {
         case kSetSave: closeOverlay(); saveBeat(false); break;
         case kSetNew: closeOverlay(); u.confirm = Confirm::NewBeat; break;
         case kSetOpen: openPicker(Picker::Beat); break;
+        case kSetName: askName(); break;
         case kSetExport: closeOverlay(); s_worker->exportBeat(u.meta, u.st.current); break;
         case kSetRename: {
             constexpr int n = (int)(sizeof kSeqNames / sizeof *kSeqNames);
@@ -2071,7 +2143,7 @@ std::string clearText(int i) {
     const std::string seq = std::string("sequence ") + (char)('A' + u.st.current);
     switch (clearRow(i)) {
         case kClearTrack: return std::string("Notes: ") + kTrackName[trackOf(u.tab)] + ", " + seq;
-        case kClearSeq: return "Notes: all, " + seq;
+        case kClearSeq: return "Notes and effects: all, " + seq;
         case kClearSound: return "Sound of pad " + std::to_string(u.drumSel + 1) + ": " + padName(u.drumSel);
         default: return "EVERYTHING: a new, empty beat";
     }
@@ -2082,7 +2154,7 @@ void clearChosen(int i) {
     switch (clearRow(i)) {
         case kClearTrack: cmd(CmdType::ClearTrack, (uint8_t)trackOf(u.tab)); break;
         case kClearSeq:
-            for (uint8_t t = 0; t < kTracks; ++t) cmd(CmdType::ClearTrack, t);
+            for (uint8_t t = 0; t <= kFxLane; ++t) cmd(CmdType::ClearTrack, t);
             break;
         case kClearSound: s_worker->loadPad((uint8_t)u.drumSel, "", false); break;
         default: u.confirm = Confirm::NewBeat; return;
@@ -2124,7 +2196,8 @@ int pickTrack() {
         default: return -1;
     }
 }
-int pickFirst() { return pickTrack() >= 0 ? 1 : 0; }
+/// The rows before the list's own: the way to the browser, the beat's name.
+int pickFirst() { return pickTrack() >= 0 || s_ui->picker == Picker::Beat ? 1 : 0; }
 
 int pickCount() {
     if (s_ui->picker == Picker::Menu) return kSettingRows;
@@ -2143,6 +2216,7 @@ std::string pickText(int i) {
         const ListEntry* e = browseEntry(i);
         return !e ? LV_SYMBOL_LEFT "  BACK" : e->dir ? LV_SYMBOL_DIRECTORY "  " + e->name : e->name;
     }
+    if (i < pickFirst() && s_ui->picker == Picker::Beat) return LV_SYMBOL_EDIT "  RENAME: " + s_ui->meta.name;
     if (i < pickFirst()) return LV_SYMBOL_DIRECTORY "  BROWSE THE CARD";
     return (*pickList())[(size_t)(i - pickFirst())].name;
 }
@@ -2157,6 +2231,11 @@ void openPicker(Picker p) {
     if (p == Picker::Kit) u.pickSel = std::max(0, u.view.kit);
     if (p == Picker::Bass) u.pickSel = 1 + std::max(0, u.view.bass);
     if (p == Picker::Pitch) u.pickSel = 1 + std::max(0, u.view.pitch);
+    if (p == Picker::Beat && !u.view.beats.empty()) {      // on the one that is open
+        u.pickSel = 1;
+        for (size_t i = 0; i < u.view.beats.size(); ++i)
+            if (u.view.beats[i].path == u.view.folder) u.pickSel = 1 + (int)i;
+    }
     u.pickAt = 0;
     u.heard.clear();
 }
@@ -2234,6 +2313,7 @@ void pickChosen(int i) {
     if (u.picker == Picker::Menu) { settingChosen(i); return; }
     if (u.picker == Picker::Metro) { metroChosen(i); return; }
     if (u.picker == Picker::Browse) { browseChosen(i); return; }
+    if (i < pickFirst() && u.picker == Picker::Beat) { askName(); return; }
     if (i < pickFirst()) { openBrowser((uint8_t)pickTrack()); return; }
     if (u.picker == Picker::Clear) {
         closeOverlay();
@@ -2312,6 +2392,7 @@ std::vector<Ref> objects() {
                           {Obj::Play, 0}, {Obj::Metro, 0},    {Obj::Battery, 0}, {Obj::Name, 0}, {Obj::Chip, 0}};
     if (pitchShown())
         for (uint8_t i : {kChipPitch, kChipVol}) o.push_back({Obj::Chip, i});
+    if (fxShown()) o.insert(o.end() - 1, Ref{Obj::Chip, kChipFxClear});
     if (repeatPlace()) o.push_back({Obj::Repeat, 0});
     for (int i = 0; i < itemCount(); ++i) o.push_back({Obj::Item, (uint8_t)i});
     for (int i = 0; i < keyCount(s_ui->tab); ++i) o.push_back({Obj::Key, keyAt(s_ui->tab, i)});
@@ -2859,10 +2940,11 @@ void drawMix(lv_layer_t* l, int32_t y0) {
             write(l, a.x1 + 7, a.y1 + 18, aw - 14, 22, (middle && c.v > 0 ? "+" : "") + std::to_string(c.v), u.meta.master.on ? C_TEXT : C_MUTED, &lv_font_montserrat_16);
         } else {
             const int fx = padOfCell(i);
-            const bool on = s_player->master().fx() & (1u << fx);
+            const bool on = s_player->master().sounding() & (1u << fx);
             const uint32_t c = kFxColor[fx / 4];
             rect(l, a.x1, a.y1, a.x2, a.y2, on ? c : C_KEY, kRound);
             if (!on) rect(l, a.x1 + 6, a.y2 - 2, a.x2 - 6, a.y2 - 1, c);   // as Pitch's keys
+            if (s_seq->fxUsed() & (1u << fx)) rect(l, a.x2 - 9, a.y1 + 4, a.x2 - 5, a.y1 + 8, on ? C_DARK : c, 2);   // the sequence has it
             write(l, a.x1, a.y1, aw, ah, kFxLabel[fx], on ? C_DARK : C_TEXT, kSmall, LV_TEXT_ALIGN_CENTER);
         }
     }
@@ -2964,7 +3046,8 @@ uint32_t contentKey() {
             for (int t = 0; t < kTracks; ++t) h.add(u.st.mute[t] | u.st.solo[t] << 1 | (u.st.frozen[t] != nullptr) << 2);
             h.add((uint32_t)u.drumSel << 8 | u.padParam);
             h.add((uint32_t)u.trackSel);
-            h.add((uint32_t)s_player->master().fx() << 1 | u.meta.master.on);
+            h.add((uint32_t)s_player->master().sounding() << 1 | u.meta.master.on);
+            h.add(s_seq->fxUsed());
             break;
     }
     return h.k;
@@ -2993,7 +3076,7 @@ std::string headName() {
             if (u.page == kPagePads) return seq + "  PAD " + std::to_string(u.drumSel + 1) + ": " + padName(u.drumSel);
             if (u.page == kPageEq) return "EQ " + seq + ": " + kTrackName[u.trackSel];
             if (u.page == kPageMaster) return "MASTERING";
-            if (u.page == kPageFx) return "HOLD A PAD";
+            if (u.page == kPageFx) return u.st.rec == kFxLane ? "REC " + seq + ": HOLD" : "HOLD A PAD";
             [[fallthrough]];
         default: return u.meta.name + (!u.adoptAt && saveKey() != u.savedKey ? " *" : "");
     }
@@ -3077,11 +3160,12 @@ void fillZones(std::vector<Cell> (&z)[kZones]) {
     bar(kMeterX, kMeterW, "", {Obj::Battery, 0});
     const bool plays = repeatPlace();            // the pads' tabs: note repeat beside the value
     const bool pitch = pitchShown();             // SLICER: the sample's pitch and level between them, two lines each
-    const int nameW = pitch ? 108 : plays ? 136 : 212, chipW = pitch ? 40 : plays ? 92 : 108, repX = 228;
+    const int nameW = pitch ? 108 : plays || fxShown() ? 136 : 212, chipW = pitch ? 40 : plays ? 92 : 108, repX = 228;
     z[kZHead].push_back(cell(0, nameW, headName(), {Obj::Name, 0}, C_KEY, gridding() ? rowColor() : acc, false, true));
     std::string chip = chipText();
     if (pitch) std::replace(chip.begin(), chip.end(), ' ', '\n');
-    z[kZHead].push_back(cell(nameW, chipW, std::move(chip), {Obj::Chip, 0}));
+    if (fxShown()) z[kZHead].push_back(cell(136, 76, "CLEAR", {Obj::Chip, kChipFxClear}, C_KEY, s_seq->fx.count ? C_REC : C_MUTED));
+    z[kZHead].push_back(cell(fxShown() ? 212 : nameW, chipW, std::move(chip), {Obj::Chip, 0}));
     if (pitch) {
         std::snprintf(b, sizeof b, snd().samplePitch ? "PITCH\n%+d" : "PITCH\n0", snd().samplePitch);
         z[kZHead].push_back(cell(148, 42, b, {Obj::Chip, kChipPitch}, C_KEY, snd().samplePitch ? acc : C_TEXT));
@@ -3308,7 +3392,7 @@ void drawOverlay(lv_event_t* e) {
         write(l, 8, kFootY - 24, kW - 16, 23, u.toast, C_DARK, textW(u.toast, kFont) > kW - 16 ? kSmall : kFont);
     }
     const ListEntry* at = u.picker == Picker::Browse ? browseEntry(u.pickSel) : nullptr;
-    foot(4, 3, u.picker == Picker::Metro ? "CHANGE" : (u.picker == Picker::Browse && (!at || at->dir)) ? "OPEN" : u.picker == Picker::Menu ? "OK" : u.picker == Picker::Clear ? "CLEAR" : "LOAD", C_ACCENT, C_DARK);
+    foot(4, 3, u.picker == Picker::Metro ? "CHANGE" : (u.picker == Picker::Browse && (!at || at->dir)) ? "OPEN" : u.picker == Picker::Menu ? "OK" : u.picker == Picker::Clear ? "CLEAR" : u.picker == Picker::Beat && !u.pickSel ? "EDIT" : "LOAD", C_ACCENT, C_DARK);
 }
 
 uint32_t overlayKey() {
@@ -3600,7 +3684,7 @@ void drawLeds() {
         }
         default:
             if (u.page == kPageFx) {
-                const uint16_t on = s_player->master().fx();
+                const uint16_t on = s_player->master().sounding();
                 for (int p = 0; p < 16; ++p) want[p] = on & (1u << p) ? kFxColor[p / 4] : dim(kFxColor[p / 4], 5);
             } else if (u.page == kPagePads) {
                 for (int p = 0; p < 16; ++p) want[p] = now - hitAt[0][p] < kFlashMs ? kDrumColor[p] : dim(kDrumColor[p], 4);
@@ -3764,6 +3848,8 @@ void tick(lv_timer_t*) {
             applyLevels();
             u.sliceSel = 0;
             u.adoptAt = now + 500;
+            if (u.backTo > 0) cmd(CmdType::Select, (uint8_t)u.backTo);
+            u.backTo = -1;
         }
         u.view.opened.reset();                   // held in u.loading alone
         u.view.openedMeta.reset();

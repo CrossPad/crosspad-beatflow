@@ -102,7 +102,12 @@ void BeatPlayer::sends(uint32_t frames, bool frozen) {
 void BeatPlayer::renderBlock(float* out, uint32_t frames) {
     const uint32_t at = e_.position();
     pieceCount_ = 0;
+    e_.holdFx(m_.fx(), m_.amount());
     e_.process(frames);
+    /* As at the block's end: one that ends on a hit is over when the hit comes. */
+    uint8_t amount = 0;
+    const uint16_t fx = seqFx_ ? e_.sequencedFx(amount) : (uint16_t)0;
+    m_.sequence(fx, amount);
     const uint8_t seq = e_.current();         // one that begins within the block has its equalizer from the block's start
     for (uint8_t t = 0; t < kTracks; ++t) {
         const float level = level_[t].load(std::memory_order_relaxed);

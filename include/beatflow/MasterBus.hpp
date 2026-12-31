@@ -8,7 +8,7 @@
  *
  * The knobs are atomics any thread sets; the rest is the render's. The
  * effects that look back (stutters, reverse, tape stop, echoes) need their
- * memory from enableFx(); without it, as in an export, they do nothing. */
+ * memory from enableFx(); without it they do nothing. */
 
 #include <atomic>
 #include <cstdint>
@@ -35,8 +35,9 @@ enum MasterFx : uint8_t {
 class MasterBus {
 public:
     ~MasterBus();
-    /// Before the render runs: the memory the effects look back into; false without room.
-    bool enableFx();
+    /// Before the render runs: the memory the effects @p which look back into; false without room.
+    bool enableFx(uint16_t which = 0xFFFF);
+    static constexpr uint16_t kEchoes = 1u << kFxEcho | 1u << kFxDub;
     void setRate(uint32_t rate) { rate_ = rate ? rate : 44100; }
 
     // ── any thread ───────────────────────────────────────────────────────
@@ -44,12 +45,17 @@ public:
     void holdFx(uint8_t fx, bool on);
     void releaseFx() { held_.store(0, std::memory_order_relaxed); }
     uint16_t fx() const { return held_.load(std::memory_order_relaxed); }
+    uint8_t amount() const { return amount_.load(std::memory_order_relaxed); }
+    /// ... and those the sequence holds too, as the last block had them.
+    uint16_t sounding() const { return sounding_.load(std::memory_order_relaxed); }
     /// How far the filters, the crush and the echoes go, 0..100.
     void setAmount(uint8_t a) { amount_.store(a > 100 ? 100 : a, std::memory_order_relaxed); }
     /// The loudest sample out since the last call, 0..1.
     float takePeak() { return peak_.exchange(0.0f, std::memory_order_relaxed); }
 
     // ── the render ───────────────────────────────────────────────────────
+    /// Before each block: the effects the sequence holds, at the AMOUNT they were recorded with. By hand is over it.
+    void sequence(uint16_t fx, uint8_t amount) { seq_ = fx; seqAmount_ = amount; }
     /// Interleaved stereo in place; @p beat frames a quarter, @p pos frames into the loop.
     void process(float* io, uint32_t frames, uint32_t beat, uint32_t pos);
 
@@ -61,7 +67,10 @@ private:
 
     std::atomic<uint8_t>  knob_[kMasterKnobs] = {};
     std::atomic<bool>     on_{false};
-    std::atomic<uint16_t> held_{0};
+    std::atomic<uint16_t> held_{0}, sounding_{0};
+    uint16_t seq_ = 0;
+    uint8_t  seqAmount_ = 60;
+    float    amt_ = 0.6f;                     ///< the block's, 0..1
     std::atomic<uint8_t>  amount_{60};
     std::atomic<float>    peak_{0.0f};
     uint32_t rate_ = 44100;
