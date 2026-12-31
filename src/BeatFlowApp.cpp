@@ -62,6 +62,7 @@
 
 #include "crosspad-gui/components/app_icon.h"
 #include "crosspad-gui/components/power_gesture.h"
+#include "crosspad-gui/components/status_bar.h"
 #include "crosspad-gui/fw/IFwViewService.h"
 #include "crosspad-gui/platform/GuiServices.h"
 #include "crosspad-gui/platform/IGuiPlatform.h"
@@ -239,7 +240,7 @@ enum class Confirm : uint8_t { None, NewBeat, Leave };
 enum class After : uint8_t { None, NewBeat, Open, Leave };
 
 /// Something the encoder can stand on and a finger can touch.
-enum class Obj : uint8_t { Bpm, Sequence, Menu, Rec, Undo, Play, Metro, Name, Chip, Repeat, Item, Key, Tab };
+enum class Obj : uint8_t { Bpm, Sequence, Menu, Rec, Undo, Play, Metro, Battery, Name, Chip, Repeat, Item, Key, Tab };
 struct Ref {
     Obj o = Obj::Key;
     uint8_t i = 0;
@@ -261,6 +262,14 @@ struct Ui {
     // STEPS: the encoder walks the steps of the chosen pad and its click sets them.
     bool steps = false;
     int cursor = 0;
+    // The pads are the sixteen steps of the cursor's bar, for the chosen sound.
+    bool padSteps = false;
+    uint16_t stepHeld = 0, stepOld = 0, stepUsed = 0;   // pads down; there before the press; turned or drawn long since
+    uint8_t stepAt[16] = {};             // the step each stands for
+    uint32_t stepDownAt[16] = {};
+    uint32_t stepsKeyAt = 0;             // when a finger landed on STEPS: held, it is the encoder's steps
+    uint16_t heardNote = 0;              // a note played for the ear alone, and until when
+    uint32_t heardUntil = 0;
     uint8_t heldSeq = 0;         // the sequence EDIT and FX were opened on: a chain goes on under them
     // EDIT: the chosen pad's sound or slice, as the Sampler's pad editor has it.
     bool padEdit = false, fine = false;   // fine: START and END by the millisecond
@@ -281,6 +290,7 @@ struct Ui {
     uint32_t toneAt = 0, trialSeen = 0, sampleRevSeen = 0;
     uint8_t stepVel = 100, stepLen = 1;   // of the next one set; its length in steps (808, PITCH)
     BeatMeta meta;
+    uint32_t pitchRevSeen = 0;            // the sample PITCH was turned for
     // REC: a take to SLICER or PITCH (recPad -1), or to the pad held down.
     RecIn recIn = RecIn::Off;
     int recPad = -1;
@@ -515,6 +525,7 @@ void applyLevels() {
         for (uint8_t t = 0; t < kTracks; ++t)
             for (uint8_t b = 0; b < kEqBands; ++b) s_player->setEq(t, b, snd.eq[t][b], q);
         for (uint8_t p = 0; p < kPads; ++p) s_player->sampler().setPadMix(p, snd.pads[p], q);
+        s_player->sampler().setSamplePitch(snd.samplePitch, q);
     }
     s_player->master().set(s_ui->meta.master);
 }
@@ -552,6 +563,8 @@ bool editing() { return s_ui->padEdit && (s_ui->tab == kTabDrums || s_ui->tab ==
 /// FX' own keys.
 enum ToneKey : int { kTnApply = 0, kTnScope, kTnPreset, kTnWas, kTnReset, kTnCancel, kTnKeys };
 bool toning() { return s_ui->toneEdit && s_ui->tab == kTabSample; }
+/// STEPS: the pads write the chosen sound's steps.
+bool gridding() { return s_ui->padSteps && trackOf(s_ui->tab) >= 0; }
 int keyCount(uint8_t tab) {
     if (editing()) return kEdKeys;
     if (toning()) return kTnKeys;
@@ -583,27 +596,29 @@ uint8_t rowId() {
     return isMelodic(t) ? noteForPad(t, (uint8_t)rowSel()) : (uint8_t)rowSel();
 }
 
-/// What the row plays on the cursor's step; nullptr nothing.
-const Event* stepEvent() {
-    const EventList& l = s_seq->tracks[trackOf(s_ui->tab)];
+/// What the row plays on step @p at; nullptr nothing.
+Event* eventAt(int at) {
+    EventList& l = s_seq->tracks[trackOf(s_ui->tab)];
     for (uint16_t i = 0; i < l.count; ++i)
-        if (l.ev[i].id == rowId() && l.ev[i].tick / kStepTicks == s_ui->cursor) return &l.ev[i];
+        if (l.ev[i].id == rowId() && l.ev[i].tick / kStepTicks == at) return &l.ev[i];
     return nullptr;
 }
+/// ... on the cursor's.
+const Event* stepEvent() { return eventAt(s_ui->cursor); }
 int stepLenOf(const Event* e) { return e ? std::clamp((e->len + kStepTicks / 2) / kStepTicks, 1, kStepPage) : s_ui->stepLen; }
 
-/// The cursor's step as it is to be; @p vel 0: off.
-void setStep(uint8_t vel, int len) {
-    Ui& u = *s_ui;
+/// Step @p at as it is to be; @p vel 0: off.
+void setStepAt(int at, uint8_t vel, int len) {
     Cmd c;
     c.type = CmdType::SetStep;
-    c.a = (uint8_t)trackOf(u.tab);
-    c.ev.tick = (uint16_t)(u.cursor * kStepTicks);
+    c.a = (uint8_t)trackOf(s_ui->tab);
+    c.ev.tick = (uint16_t)(at * kStepTicks);
     c.ev.id = rowId();
     c.ev.vel = vel;
     c.ev.len = isMelodic(c.a) ? (uint16_t)(len * kStepTicks) : 0;
     if (!s_engine->pushCmd(c)) std::printf("[BeatFlow] command ring full\n");
 }
+void setStep(uint8_t vel, int len) { setStepAt(s_ui->cursor, vel, len); }
 
 void toggleStep() {
     Ui& u = *s_ui;
@@ -611,6 +626,121 @@ void toggleStep() {
     setStep(there ? 0 : u.stepVel, u.stepLen);
     const uint8_t t = (uint8_t)trackOf(u.tab);
     if (!there && !u.st.playing && !isMelodic(t)) s_engine->pushHit(Hit{t, rowId(), u.stepVel});
+}
+
+/* ── STEPS on the pads: sixteen of them, the bar's sixteen steps ───────── */
+
+constexpr uint32_t kTieMs = 250;   // a pad down this long: another after it draws its note that far
+
+/// The note played for the ear ends.
+void hushRow() {
+    Ui& u = *s_ui;
+    if (!u.heardNote) return;
+    s_engine->pushHit(Hit{(uint8_t)(u.heardNote >> 8 & 0x7F), (uint8_t)u.heardNote, 0});
+    u.heardNote = 0;
+}
+
+/// The row's sound, while nothing plays: a beat that runs has it on its step.
+void hearRow(uint8_t vel) {
+    Ui& u = *s_ui;
+    if (u.st.playing || u.st.rec >= 0) return;
+    hushRow();
+    const uint8_t t = (uint8_t)trackOf(u.tab);
+    s_engine->pushHit(Hit{t, rowId(), vel});
+    if (!isMelodic(t)) return;
+    u.heardNote = (uint16_t)(kHeld | t << 8 | rowId());
+    u.heardUntil = nowMs() + 200;
+}
+
+/// Other steps, another sound: what the pads held stood for is gone.
+void dropSteps() { s_ui->stepHeld = 0; }
+
+/// The note that sounds into step @p at from one before it.
+Event* tailAt(int at) {
+    if (!isMelodic((uint8_t)trackOf(s_ui->tab))) return nullptr;
+    EventList& l = s_seq->tracks[trackOf(s_ui->tab)];
+    for (uint16_t i = 0; i < l.count; ++i) {
+        const int from = l.ev[i].tick / kStepTicks;
+        if (l.ev[i].id == rowId() && from < at && from + stepLenOf(&l.ev[i]) > at) return &l.ev[i];
+    }
+    return nullptr;
+}
+
+/// The first step of the bar the pads are.
+int barFirst() { return s_ui->cursor / kStepPage * kStepPage; }
+
+/// Down: an empty step is set at once, one that is there goes when the pad is let go --
+/// unless it was held to be turned (velocity) or drawn longer (a note, to the pad struck after it).
+void stepDown(uint8_t pad) {
+    Ui& u = *s_ui;
+    const int at = barFirst() + pad;
+    const uint16_t bit = (uint16_t)(1u << pad);
+    if (isMelodic((uint8_t)trackOf(u.tab)))
+        for (int h = pad - 1; h >= 0; --h) {
+            if (!(u.stepHeld & (1u << h)) || nowMs() - u.stepDownAt[h] < kTieMs) continue;
+            const Event* e = eventAt(u.stepAt[h]);
+            if (!e) break;
+            setStepAt(u.stepAt[h], e->vel, at - u.stepAt[h] + 1);
+            u.stepLen = (uint8_t)(at - u.stepAt[h] + 1);
+            u.stepUsed |= (uint16_t)(1u << h);
+            return;
+        }
+    if (!eventAt(at))
+        if (const Event* e = tailAt(at)) {       // a long note ends where it is struck
+            const int from = e->tick / kStepTicks;
+            u.cursor = from;
+            setStepAt(from, e->vel, at - from);
+            return;
+        }
+    u.cursor = at;
+    u.stepHeld |= bit;
+    u.stepUsed &= (uint16_t)~bit;
+    u.stepAt[pad] = (uint8_t)at;
+    u.stepDownAt[pad] = nowMs();
+    if (eventAt(at)) {
+        u.stepOld |= bit;
+        return;
+    }
+    u.stepOld &= (uint16_t)~bit;
+    setStepAt(at, u.stepVel, u.stepLen);
+    hearRow(u.stepVel);
+}
+
+void stepUp(uint8_t pad) {
+    Ui& u = *s_ui;
+    const uint16_t bit = (uint16_t)(1u << pad);
+    if ((u.stepHeld & bit) && (u.stepOld & bit) && !(u.stepUsed & bit)) setStepAt(u.stepAt[pad], 0, 1);
+    u.stepHeld &= (uint16_t)~bit;
+}
+
+/// The encoder with steps held: how hard they are.
+void turnHeld(int d) {
+    Ui& u = *s_ui;
+    for (int p = 0; p < kPads; ++p) {
+        if (!(u.stepHeld & (1u << p))) continue;
+        Event* e = eventAt(u.stepAt[p]);
+        if (!e) continue;
+        e->vel = (uint8_t)std::clamp(e->vel + 5 * d, 1, 127);     // here too: the next turn may come before the engine's copy
+        setStepAt(u.stepAt[p], e->vel, stepLenOf(e));
+        u.stepUsed |= (uint16_t)(1u << p);
+        u.cursor = u.stepAt[p];
+    }
+}
+
+/// The encoder with none held: the sound the pads write.
+void turnRow(int d) {
+    Ui& u = *s_ui;
+    const int rows = u.tab == kTabSample ? std::max(1, sliceCount()) : kPads;
+    dropSteps();
+    rowSel() = ((rowSel() + d) % rows + rows) % rows;
+    hearRow(100);
+}
+
+void nextStepBar() {
+    Ui& u = *s_ui;
+    dropSteps();
+    if (steps() <= kStepPage) toast("one bar: DOUBLE in SEQ makes it two");
+    u.cursor = (u.cursor + kStepPage) % steps();
 }
 
 /// Past the row's end the next pad's begins.
@@ -631,6 +761,14 @@ struct Value {
 
 void startHandCut();
 void applyPads();
+
+/// The pads play again.
+void leaveGrid() {
+    if (!s_ui->padSteps) return;
+    s_ui->padSteps = false;
+    dropSteps();
+    applyPads();
+}
 
 /* ── What is a sequence's own ───────────────────────────────────────────── */
 
@@ -780,6 +918,7 @@ void setTrim(int key, int ms) {
 void togglePadEdit() {
     Ui& u = *s_ui;
     if (!u.padEdit && u.tab == kTabSample && !sliceCount()) { toast("record or pick a file first"); return; }
+    leaveGrid();
     u.heldSeq = u.st.current;
     u.padEdit = !u.padEdit;
     u.steps = u.edit = u.fine = false;
@@ -925,6 +1064,7 @@ void openTone() {
     if (!sliceCount()) { toast("record or pick a file first"); return; }
     if (!u.view.busy.empty()) return;            // said on the screen: an APPLY under way changes what the knobs start from
     if (u.handCut) startHandCut();
+    leaveGrid();
     u.heldSeq = u.st.current;
     u.toneEdit = true;
     u.steps = u.edit = u.padEdit = u.toneWas = u.toneHear = false;
@@ -982,17 +1122,21 @@ void tapToneKey(int i) {
 /// REP is in the head: on the pads' tabs, but where STEPS has a note's LEN there.
 bool repeatShown() {
     const int t = trackOf(s_ui->tab);
-    return t >= 0 && !(s_ui->steps && isMelodic((uint8_t)t));
+    return t >= 0 && !((s_ui->steps || gridding()) && isMelodic((uint8_t)t));
 }
 /// Its place in the head has a key: REP, or LEN.
 bool repeatPlace() { return trackOf(s_ui->tab) >= 0 && !toning(); }
+
+/// SLICER's PITCH and VOL, the whole sample's, stand in the head beside CUT; VOL is the track's fader in MIX.
+constexpr uint8_t kChipPitch = 1, kChipVol = 2;
+bool pitchShown() { return s_ui->tab == kTabSample && sliceCount() && !editing() && !toning() && !gridding() && !s_ui->steps; }
 
 /// The pads' job on this tab.
 void applyPads() {
     const Ui& u = *s_ui;
     int8_t does = (int8_t)trackOf(u.tab);
     if (u.tab == kTabMix) does = u.page == kPageFx ? (int8_t)kPadsFx : u.page == kPagePads ? (int8_t)kDrums : (int8_t)kPadsScreen;
-    if (u.handCut || u.copyArmed || toning()) does = kPadsScreen;
+    if (u.handCut || u.copyArmed || toning() || gridding()) does = kPadsScreen;
     s_padsDo.store(does);
     s_padsRepeat.store(repeatShown());
 }
@@ -1062,7 +1206,9 @@ Value valueOf(Ref r) {
             if (!repeatShown()) return {stepLenOf(stepEvent()), 1, kStepPage, 1};
             return {u.repeatLast, 1, kRepeats - 1, 1};
         case Obj::Chip:
-            if (editing() || toning()) return {};
+            if (r.i == kChipVol) return pitchShown() ? Value{u.meta.level[kSample], 0, 100, 2} : Value{};
+            if (r.i == kChipPitch) return pitchShown() ? Value{snd().samplePitch, -kSamplePitchMax, kSamplePitchMax, 1} : Value{};
+            if (editing() || toning() || gridding()) return {};
             if (u.steps) {
                 const Event* e = stepEvent();
                 return {e ? e->vel : u.stepVel, 1, 127, 3};
@@ -1118,7 +1264,14 @@ void setValue(Ref r, int v) {
             }
             break;
         case Obj::Chip:
-            if (u.steps) {
+            if (r.i) {
+                if (v == was.v) break;
+                if (r.i == kChipVol) u.meta.level[kSample] = (uint8_t)v;
+                else snd().samplePitch = (int8_t)v;
+                applyLevels();
+                if (r.i == kChipPitch && u.st.frozen[kSample]) cmd(CmdType::Freeze, kSample);   // the render has the old one in it
+                if (!u.st.playing && !u.handCut) s_engine->pushHit(Hit{kSample, (uint8_t)u.sliceSel, 110});
+            } else if (u.steps) {
                 u.stepVel = (uint8_t)v;
                 if (const Event* e = stepEvent()) setStep(u.stepVel, stepLenOf(e));
             } else if (u.tab == kTabDrums) cmd(CmdType::SetSwing, (uint8_t)v);
@@ -1210,6 +1363,7 @@ uint32_t saveKey() {
             for (int8_t db : t) mix((uint8_t)db);
         for (const PadMix& m : o.pads) place(m);
         for (int8_t v : l.tone.v) mix((uint8_t)v);
+        mix((uint8_t)o.samplePitch);
         for (int p = 0; p < kPads; ++p) {
             edit(p, o.edit[p]);
             if (o.slice[p].any()) {
@@ -1359,6 +1513,7 @@ void startHandCut() {
         return;
     }
     if (u.st.playing) cmd(CmdType::Stop);
+    leaveGrid();
     u.steps = false;
     u.handCut = true;
     u.handAt = nowMs();
@@ -1459,10 +1614,25 @@ void doubleSeq() {
     toast((std::string(1, (char)('A' + u.st.current)) + ": " + std::to_string(u.st.bars * 2) + " bars, UNDO takes it back").c_str());
 }
 
+/// STEPS: the pads write steps, or play again.
+void toggleGrid() {
+    Ui& u = *s_ui;
+    if (u.padSteps) { leaveGrid(); return; }
+    if (u.tab == kTabSample && !sliceCount()) { toast("record or pick a file first"); return; }
+    if (u.handCut) startHandCut();
+    u.padSteps = true;
+    u.edit = false;
+    u.focus = {Obj::Key, kKeySteps};
+    dropSteps();
+    applyPads();
+    toast("PADS: steps   TURN: sound   CLICK: next bar");
+}
+
 void toggleSteps() {
     Ui& u = *s_ui;
     if (!u.steps && u.tab == kTabSample && !sliceCount()) { toast("record or pick a file first"); return; }
     if (u.handCut) startHandCut();
+    leaveGrid();
     u.steps = !u.steps;
     u.edit = false;
     u.focus = {Obj::Key, kKeySteps};
@@ -1522,9 +1692,16 @@ void tapKey(int i) {
     }
     if (i == 0) {
         if (u.handCut) startHandCut();
+        leaveGrid();                                 // what is recorded is played
         cmd(CmdType::Record, (uint8_t)trackOf(u.tab));   // again on the same track: recording ends, the loop plays on
-    } else if (i == kKeySteps) toggleSteps();
-    else if (u.tab == kTabDrums && i == kKeySample) openBrowser(kDrums);
+    } else if (i == kKeySteps) {
+        if (u.steps) toggleSteps();
+        else toggleGrid();
+    }
+    else if (u.tab == kTabDrums && i == kKeySample) {
+        leaveGrid();                                 // there a pad is where the sound goes
+        openBrowser(kDrums);
+    }
     else if (u.tab == kTabDrums && i == kKeyEdit) togglePadEdit();
     else if (u.tab == kTabDrums) {
         cmd(CmdType::SetQuant, (uint8_t)(((int)u.st.quant + 1) % 4));
@@ -1572,6 +1749,7 @@ void barRec() {
     const int own = trackOf(u.tab);
     if (u.handCut) startHandCut();
     if (toning()) closeTone(false);              // the pads play again
+    leaveGrid();
     cmd(CmdType::Record, (uint8_t)(own >= 0 ? own : u.st.rec >= 0 ? u.st.rec : u.recTrack));
 }
 
@@ -1587,6 +1765,9 @@ void act(Ref r) {
             toast(u.metro.on ? "metronome ON   (hold: options)" : "metronome OFF   (hold: options)");
             break;
         case Obj::Play: cmd(u.st.playing ? CmdType::Stop : CmdType::Play); break;
+        case Obj::Battery:               // the quick settings, as pulled down; turned off in Settings, MENU has the same
+            if (!crosspad_gui::statusbar_toggle_drawer() && !crosspad_gui::statusbar_drawer_is_open()) openPicker(Picker::Menu);
+            break;
         case Obj::Sequence: setTab(kTabSeq); break;
         case Obj::Menu: openPicker(Picker::Menu); break;
         case Obj::Tab: setTab((Tab)r.i); break;
@@ -1610,6 +1791,7 @@ void act(Ref r) {
         case Obj::Chip:
             if (editing()) hearEdit();
             else if (toning()) hearTone();
+            else if (gridding()) nextStepBar();
             else if (u.tab == kTabSeq) nextBars();
             else if (u.tab == kTabRec) nextRecInput(1);
             else if (u.tab == kTabMix && u.page == kPageMaster) {
@@ -2114,7 +2296,9 @@ int itemCount() {
 /// Everything that can be chosen now, as it is read: top to bottom, left to right.
 std::vector<Ref> objects() {
     std::vector<Ref> o = {{Obj::Bpm, 0},  {Obj::Sequence, 0}, {Obj::Menu, 0}, {Obj::Rec, 0}, {Obj::Undo, 0},
-                          {Obj::Play, 0}, {Obj::Metro, 0},    {Obj::Name, 0}, {Obj::Chip, 0}};
+                          {Obj::Play, 0}, {Obj::Metro, 0},    {Obj::Battery, 0}, {Obj::Name, 0}, {Obj::Chip, 0}};
+    if (pitchShown())
+        for (uint8_t i : {kChipPitch, kChipVol}) o.push_back({Obj::Chip, i});
     if (repeatPlace()) o.push_back({Obj::Repeat, 0});
     for (int i = 0; i < itemCount(); ++i) o.push_back({Obj::Item, (uint8_t)i});
     for (int i = 0; i < keyCount(s_ui->tab); ++i) o.push_back({Obj::Key, keyAt(s_ui->tab, i)});
@@ -2144,7 +2328,9 @@ void encoderTurn(int d) {
         return;
     }
     if (!u.edit) {
-        if (u.steps) moveStep(d);
+        if (gridding() && u.stepHeld) turnHeld(d);
+        else if (gridding()) turnRow(d);
+        else if (u.steps) moveStep(d);
         else moveFocus(d);
         return;
     }
@@ -2161,6 +2347,9 @@ void encoderClick() {
         const bool trims = editing() && u.focus.o == Obj::Key && !u.fine;     // coarse, then fine, then done
         if (trims) toast("fine: 1 ms a step");
         u.fine = u.edit = trims;
+    }
+    else if (gridding()) {
+        if (!u.stepHeld) nextStepBar();
     }
     else if (u.steps) toggleStep();
     else if (u.focus.o == Obj::Repeat) toggleRepeat();
@@ -2198,6 +2387,7 @@ bool onPowerBack(void*) {
     if (u.picker == Picker::Browse && browseUp()) return true;
     if (overlayOpen()) closeOverlay();
     else if (u.edit) u.edit = u.fine = false;
+    else if (gridding()) leaveGrid();
     else if (u.steps) toggleSteps();
     else if (editing()) togglePadEdit();
     else if (toning()) closeTone(false);
@@ -2219,6 +2409,7 @@ void padOnScreen(const PadEv& ev) {
     Ui& u = *s_ui;
     const uint8_t pad = ev.pad;
     if (!ev.vel) {
+        if (gridding()) stepUp(pad);
         if (u.recIn == RecIn::Recording && u.recPad == pad) {
             if (nowMs() - u.recStart < kTapMs) {      // a tap: the pad as it is
                 u.recDrop = true;
@@ -2234,6 +2425,10 @@ void padOnScreen(const PadEv& ev) {
         if (ev.whole <= 0 || u.hand.count >= Slices::kMax) return;
         if ((uint32_t)ev.whole > u.hand.start[u.hand.count - 1] + 512) u.hand.start[u.hand.count++] = (uint32_t)ev.whole;
         u.sliceSel = u.hand.count - 1;
+        return;
+    }
+    if (gridding()) {
+        stepDown(pad);
         return;
     }
     switch (u.tab) {
@@ -2320,6 +2515,34 @@ void hearLane(int i) {
     s_engine->pushHit(Hit{l.track, l.track == kDrums ? l.id : (uint8_t)s_ui->sliceSel, 110});
 }
 
+uint32_t rowColor() {
+    const Ui& u = *s_ui;
+    return u.tab == kTabDrums ? kDrumColor[u.drumSel] : kTrackColor[trackOf(u.tab)];
+}
+
+/// The bar's steps as the row plays them: how hard each is; kStepTail where a note goes on.
+constexpr uint8_t kStepTail = 0xFF;
+void rowSteps(uint8_t (&out)[kStepPage]) {
+    const uint8_t t = (uint8_t)trackOf(s_ui->tab), id = rowId();
+    const int first = barFirst();
+    const EventList& list = s_seq->tracks[t];
+    std::fill(out, out + kStepPage, (uint8_t)0);
+    for (uint16_t i = 0; i < list.count; ++i) {
+        const Event& e = list.ev[i];
+        if (e.id != id) continue;
+        const int at = e.tick / kStepTicks - first, len = isMelodic(t) ? stepLenOf(&e) : 1;
+        for (int k = 1; k < len; ++k)
+            if (at + k >= 0 && at + k < kStepPage && !out[at + k]) out[at + k] = kStepTail;
+        if (at >= 0 && at < kStepPage && (out[at] == kStepTail || e.vel > out[at])) out[at] = e.vel;
+    }
+}
+
+/// STEPS: round the bar of the row that the pads are.
+void frameBar(lv_layer_t* l, int32_t names, int32_t cw, int32_t y1, int32_t y2) {
+    const int32_t x = names + barFirst() * cw;
+    frame(l, x - 1, y1 - 1, x + kStepPage * cw - 1, y2 + 1, 0xFFFFFF, 3);
+}
+
 void drawLanes(lv_layer_t* l, int32_t y0) {
     const Ui& u = *s_ui;
     const int n = stepsShown(), first = stepsFirst(), now = u.step % steps() - first;
@@ -2331,6 +2554,7 @@ void drawLanes(lv_layer_t* l, int32_t y0) {
         const bool sel = !ln.all && ln.id == (ln.track == kDrums ? u.drumSel : u.sliceSel);
         rect(l, 2, y, kNameW - 4, y + kLaneH - 3, sel ? ln.color : C_KEY, kRound);
         write(l, 5, y, kNameW - 9, kLaneH - 2, ln.name, sel ? C_DARK : ln.color, kSmall);
+        const uint32_t color = gridding() && !sel ? mixed(C_KEY, ln.color, 115) : ln.color;   // STEPS: the others stand back
         uint8_t hit[kMaxBars * 16] = {};          // how hard
         const EventList& list = s_seq->tracks[ln.track];
         for (uint16_t i = 0; i < list.count; ++i) {
@@ -2343,9 +2567,10 @@ void drawLanes(lv_layer_t* l, int32_t y0) {
             const uint32_t empty = head ? C_LOW : (s / 4) % 2 ? C_KEY : C_LINE;
             const int32_t top = u.steps ? y + (kLaneH - 8) * (127 - hit[s]) / 127 : y;   // STEPS shows the velocity
             if (!hit[s] || top > y) rect(l, x, y, x + cw - gap, y2, empty);
-            if (hit[s]) rect(l, x, top, x + cw - gap, y2, ln.color);
+            if (hit[s]) rect(l, x, top, x + cw - gap, y2, color);
             if (hit[s] && head) rect(l, x, y, x + cw - gap, y + 3, 0xFFFFFF);
         }
+        if (gridding() && sel) frameBar(l, kNameW, cw, y, y + kLaneH - 3);
         if (u.steps && sel) {
             const int32_t x = kNameW + (u.cursor - first) * cw;
             frame(l, x - 1, y - 1, x + cw - 1, y + kLaneH - 2, 0xFFFFFF, 2);
@@ -2435,6 +2660,7 @@ void drawRoll(lv_layer_t* l, int32_t y0) {
         const int32_t x2 = std::min<int32_t>(kNameW + n * cw - gap, x1 + std::max<int32_t>(cw - gap, (int32_t)ev.len * cw / kStepTicks - 2));
         rect(l, std::max(x1, kNameW), y, x2, y + rh - 2, pad > steps0 ? 0xFFFFFF : color, 2);
     }
+    if (gridding()) frameBar(l, kNameW, cw, y0 + (rows - 1 - frow) * rh, y0 + (rows - 1 - frow) * rh + rh - 2);
     if (u.steps) {
         const int32_t x = kNameW + (u.cursor - first) * cw, y = y0 + (rows - 1 - frow) * rh;
         frame(l, x - 1, y - 1, x + cw - 1, y + rh - 1, C_ACCENT, 2);
@@ -2640,7 +2866,7 @@ void drawContent(lv_event_t* e) {
         case kTabDrums: drawLanes(l, c.y1); break;
         case kTabRec: drawRec(l, c.y1); break;
         case kTabSample:
-            if (u.steps) drawLanes(l, c.y1);
+            if (u.steps || gridding()) drawLanes(l, c.y1);
             else drawWave(l, c.y1);
             break;
         case kTabBass:
@@ -2666,7 +2892,7 @@ void drawContent(lv_event_t* e) {
 /// The step the playhead stands on, where the tab shows one; -1 not.
 int headStep() {
     const Ui& u = *s_ui;
-    if (!u.st.playing || u.st.countIn || trackOf(u.tab) < 0 || editing() || (u.tab == kTabSample && !u.steps)) return -1;
+    if (!u.st.playing || u.st.countIn || trackOf(u.tab) < 0 || editing() || (u.tab == kTabSample && !u.steps && !gridding())) return -1;
     const int at = u.step % steps() - stepsFirst();
     return at >= 0 && at < stepsShown() ? at : -1;
 }
@@ -2682,6 +2908,7 @@ uint32_t contentKey() {
     h.add((uint32_t)u.st.current << 8 | u.st.bars);
     h.add(u.view.padsRev);
     h.add(u.steps ? 1 + (uint32_t)u.cursor : 0);
+    h.add(gridding() ? 1 + (uint32_t)barFirst() : 0);
     h.add(u.st.countIn);
     h.add((uint32_t)editing() << 1 | (uint32_t)toning());
     if (editing()) {
@@ -2739,7 +2966,7 @@ std::string headName() {
     const std::string seq(1, seqLetter());       // whose sound it is
     if (editing()) return seq + "  " + (editTrack() == kSample ? "SLICE " + std::to_string(u.sliceSel + 1) : std::to_string(u.drumSel + 1) + ": " + padName(u.drumSel));
     if (toning()) return !u.toneAll && u.toneNew.own ? "FX " + seq + ", TURNED: " + sliceList(u.toneNew.own) : "FX " + seq + ": " + v.sampleName;
-    if (u.steps) {
+    if (u.steps || gridding()) {
         const int row = rowSel();
         return u.tab == kTabDrums ? padName(row) : u.tab == kTabSample ? "SLICE " + std::to_string(row + 1) : noteName(rowId());
     }
@@ -2774,6 +3001,10 @@ std::string chipText() {
         return b;
     }
     if (toning()) return LV_SYMBOL_PLAY " SLICE " + std::to_string(u.sliceSel + 1);
+    if (gridding()) {
+        if (const Event* e = u.stepHeld ? stepEvent() : nullptr) return "VEL " + std::to_string(e->vel);
+        return "BAR " + std::to_string(u.cursor / kStepPage + 1) + " / " + std::to_string(steps() / kStepPage);
+    }
     if (u.steps) return "VEL " + std::to_string(valueOf({Obj::Chip, 0}).v);
     switch (u.tab) {
         case kTabDrums: return "SWING " + std::to_string(u.st.swing);
@@ -2790,6 +3021,8 @@ std::string chipText() {
             return "AMOUNT " + std::to_string(u.fxAmount);
     }
 }
+
+constexpr int32_t kMeterX = 274, kMeterW = 44;   // the bar's last tile
 
 bool barRecording() { return s_ui->st.rec >= 0 || s_ui->recIn == RecIn::Recording; }
 
@@ -2828,13 +3061,22 @@ void fillZones(std::vector<Cell> (&z)[kZones]) {
     bar(164, 38, "", {Obj::Undo, 0});
     bar(204, 38, "", {Obj::Play, 0}, u.st.playing);
     bar(244, 28, "", {Obj::Metro, 0}, u.metro.on);
+    bar(kMeterX, kMeterW, "", {Obj::Battery, 0});
     const bool plays = repeatPlace();            // the pads' tabs: note repeat beside the value
-    const int nameW = plays ? 136 : 212, chipW = plays ? 92 : 108;
-    z[kZHead].push_back(cell(0, nameW, headName(), {Obj::Name, 0}, C_KEY, acc, false, true));
-    z[kZHead].push_back(cell(nameW, chipW, chipText(), {Obj::Chip, 0}));
+    const bool pitch = pitchShown();             // SLICER: the sample's pitch and level between them, two lines each
+    const int nameW = pitch ? 108 : plays ? 136 : 212, chipW = pitch ? 40 : plays ? 92 : 108, repX = 228;
+    z[kZHead].push_back(cell(0, nameW, headName(), {Obj::Name, 0}, C_KEY, gridding() ? rowColor() : acc, false, true));
+    std::string chip = chipText();
+    if (pitch) std::replace(chip.begin(), chip.end(), ' ', '\n');
+    z[kZHead].push_back(cell(nameW, chipW, std::move(chip), {Obj::Chip, 0}));
+    if (pitch) {
+        std::snprintf(b, sizeof b, snd().samplePitch ? "PITCH\n%+d" : "PITCH\n0", snd().samplePitch);
+        z[kZHead].push_back(cell(148, 42, b, {Obj::Chip, kChipPitch}, C_KEY, snd().samplePitch ? acc : C_TEXT));
+        z[kZHead].push_back(cell(190, 38, "VOL\n" + std::to_string(u.meta.level[kSample]), {Obj::Chip, kChipVol}));
+    }
     if (plays) {
         const bool shown = repeatShown(), on = shown && u.repeat;
-        z[kZHead].push_back(cell(228, 92, repeatText(), {Obj::Repeat, 0}, on ? acc : C_KEY, on ? C_DARK : shown ? C_MUTED : C_TEXT));
+        z[kZHead].push_back(cell(repX, kW - repX, repeatText(), {Obj::Repeat, 0}, on ? acc : C_KEY, on ? C_DARK : shown ? C_MUTED : C_TEXT));
     }
     const int keys = keyCount(u.tab);
     for (int at = 0; at < keys; ++at) {
@@ -2858,7 +3100,7 @@ void fillZones(std::vector<Cell> (&z)[kZones]) {
                 fg = C_DARK;
             }
         } else if ((u.tab == kTabMix && i == u.page) || (u.tab == kTabSeq && ((i == 1 && u.copyArmed) || (i == kSeqChain && u.st.chainOn))) ||
-            (u.tab == kTabSample && ((i == kKeyHand && u.handCut) || (i == kKeyTone && toneOn()))) || (u.tab == kTabRec && ((i == kRecClean && u.micClean && u.recSrc == crosspad::RecInput::Mic) || i == (u.recPitch ? kRecPitch : kRecSlicer))) || (plays && i == kKeySteps && u.steps)) {
+            (u.tab == kTabSample && ((i == kKeyHand && u.handCut) || (i == kKeyTone && toneOn()))) || (u.tab == kTabRec && ((i == kRecClean && u.micClean && u.recSrc == crosspad::RecInput::Mic) || i == (u.recPitch ? kRecPitch : kRecSlicer))) || (plays && i == kKeySteps && (u.steps || gridding()))) {
             back = acc;
             fg = C_DARK;
         }
@@ -2939,13 +3181,11 @@ void drawSign(lv_layer_t* l, const Cell& c, int32_t x, int32_t y, uint32_t fg) {
 }
 
 /// The load, the voices and the battery: Studio's last tile.
-constexpr int32_t kMeterX = 274, kMeterW = 44;
 constexpr int kVoiceMax = StudioSampler::kDrumVoices + StudioSampler::kSliceVoices + 2 * StudioSampler::kNoteVoices;
 
-void drawMeter(lv_layer_t* l, int32_t y1, int32_t y2, uint32_t wash) {
+void drawMeter(lv_layer_t* l, int32_t y1, int32_t y2) {
     const Ui& u = *s_ui;
     constexpr int32_t x1 = kMeterX, w = kMeterW;
-    rect(l, x1, y1, x1 + w - 1, y2, wash, kRound);
     const bool red = u.cpu >= 90, amber = !red && u.cpu >= 75;
     if (red || amber) rect(l, x1 + 1, y1 + 1, x1 + w - 2, y1 + 12, C_DARK, 3);
     write(l, x1 - 2, y1 + 1, w + 4, 12, u.cpu < 0 ? "VOICES" : "CPU " + std::to_string(u.cpu) + "%", red ? C_REC : amber ? C_AMBER : C_DARK, kSmall, LV_TEXT_ALIGN_CENTER);
@@ -2977,12 +3217,13 @@ void drawTop(lv_event_t* e) {
             const std::string value = pos ? x.text.substr(nl + 1) : x.text;
             write(l, x1, y1 + 4, w, 12, pos ? x.text.substr(0, nl) : "BPM", fg, kSmall, LV_TEXT_ALIGN_CENTER);
             write(l, x1, y1 + 15, w, 17, value, fg, textW(value, kFont) > w ? kSmall : kFont, LV_TEXT_ALIGN_CENTER);
+        } else if (x.ref.o == Obj::Battery) {
+            drawMeter(l, y1, y2);
         } else {
             drawSign(l, x, x1 + w / 2, (y1 + y2 + 1) / 2, fg);
         }
         if (focus) frame(l, x1, y1, x2, y2, ink ? 0xFFFFFF : C_DARK, kRound);
     }
-    drawMeter(l, y1, y2, wash);
 }
 
 /* ── Drawing: a list or a question, over the whole screen ─────────────── */
@@ -3162,6 +3403,30 @@ void touchStep(int32_t x, int32_t y) {
     if (same && x >= names) toggleStep();
 }
 
+/// STEPS: a touch chooses the sound of its row and, on the steps, the bar.
+void touchRow(int32_t x, int32_t y) {
+    Ui& u = *s_ui;
+    u.edit = false;
+    u.focus = {Obj::Key, kKeySteps};
+    int row = rowSel();
+    const bool notes = isMelodic((uint8_t)trackOf(u.tab));
+    if (notes) {
+        const int s0 = scaleSteps(u.meta.scale), rh = kContentH / (s0 + 1), deg = std::max(0, s0 - (int)y / rh);
+        if (deg != (row == s0 ? s0 : row % s0)) row = deg;
+    } else {
+        const Lane& l = s_lanes[std::min<int>(3, y / 25)];
+        if (l.all) return;               // the slices have their own tab
+        if (l.track == kSample && l.id >= sliceCount()) return;
+        row = l.id;
+    }
+    dropSteps();
+    const int32_t names = notes ? kRollNameW : kLaneNameW, bar = (kW - names) / steps() * kStepPage;
+    if (x >= names) u.cursor = std::min<int>(steps() / kStepPage - 1, (x - names) / bar) * kStepPage + u.cursor % kStepPage;
+    const bool other = row != rowSel();
+    rowSel() = row;
+    if (other || x < names) hearRow(100);
+}
+
 void onTouch(lv_event_t* e) {
     Ui& u = *s_ui;
     const lv_event_code_t code = lv_event_get_code(e);
@@ -3169,10 +3434,11 @@ void onTouch(lv_event_t* e) {
     lv_indev_get_point(lv_indev_active(), &p);
     if (code == LV_EVENT_PRESSED) {
         u.dragging = false;
-        u.metroHeld = 0;
+        u.metroHeld = u.stepsKeyAt = 0;
         if (overlayOpen()) { touchOverlay(p.x, p.y); return; }
         if (p.y >= kContentY && p.y < kContentY + kContentH) {
             const int32_t y = p.y - kContentY;
+            if (gridding()) { touchRow(p.x, y); return; }
             if (u.steps) { touchStep(p.x, y); return; }
             if (editing() && y >= kEditWaveY) {          // the nearer of the two lines, to slide; let go at once, the pad is heard
                 if (!editCuts()) return;
@@ -3220,6 +3486,7 @@ void onTouch(lv_event_t* e) {
                 if (p.x < c.x || p.x > c.x + c.w) continue;
                 const Ref r = c.ref;   // acting may rebuild the cells
                 if (r.o == Obj::Metro) u.metroHeld = nowMs();
+                if (r == Ref{Obj::Key, kKeySteps} && trackOf(u.tab) >= 0 && !editing() && !toning() && !u.steps) u.stepsKeyAt = nowMs();
                 touch(r, p);
                 return;
             }
@@ -3230,6 +3497,11 @@ void onTouch(lv_event_t* e) {
         u.metroHeld = 0;
         act({Obj::Metro, 0});            // it stays as it was before the finger
         openPicker(Picker::Metro);
+        return;
+    }
+    if (code == LV_EVENT_PRESSING && u.stepsKeyAt && nowMs() - u.stepsKeyAt >= kHoldMs) {
+        u.stepsKeyAt = 0;
+        toggleSteps();
         return;
     }
     if (code == LV_EVENT_PRESSING && u.dragging) {
@@ -3244,7 +3516,7 @@ void onTouch(lv_event_t* e) {
         return;
     }
     if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
-        u.metroHeld = 0;
+        u.metroHeld = u.stepsKeyAt = 0;
         // REP held down while pads were played: on for as long as the finger was there.
         if (u.dragging && !u.dragMoved && u.drag.o == Obj::Repeat && repeatShown() && u.repTouchedOn && u.repeat && u.padHits != u.repHits)
             toggleRepeat();
@@ -3267,7 +3539,16 @@ void drawLeds() {
     for (int t = 0; t < 2; ++t)
         for (int p = 0; p < 16; ++p)
             if (seqHits[t] & (1u << p)) hitAt[t][p] = now;
-    switch (u.tab) {
+    if (gridding()) {
+        uint8_t row[kStepPage];
+        rowSteps(row);
+        const int head = u.st.playing && !u.st.countIn ? u.step % steps() - barFirst() : -1;
+        for (int p = 0; p < kStepPage; ++p) {
+            const bool on = row[p] && row[p] != kStepTail;
+            want[p] = on ? dim(rowColor(), row[p] >= 80 ? 1 : row[p] >= 40 ? 2 : 3) : row[p] ? dim(rowColor(), 6) : p % 4 ? 0 : 0x181818;
+            if (p == head) want[p] = on ? 0xFFFFFF : 0x505050;
+        }
+    } else switch (u.tab) {
         case kTabSeq: {
             BeatEngine::SeqInfo tmp;
             for (uint8_t p = 0; p < 8; ++p) {
@@ -3355,6 +3636,7 @@ void setTab(Tab t) {
     u.tab = t;
     if (trackOf(t) >= 0) u.recTrack = (uint8_t)trackOf(t);
     u.edit = false;
+    leaveGrid();
     u.steps = u.padEdit = u.fine = false;
     u.copyArmed = false;
     u.focus = {Obj::Key, (uint8_t)(t == kTabMix ? u.page : 0)};
@@ -3406,7 +3688,7 @@ void paint() {
             lv_obj_invalidate_area(zn.obj, &a);
         }
     }
-    if (s_ui->tab == kTabDrums || (s_ui->tab == kTabSample && s_ui->steps)) chooseLanes();
+    if (s_ui->tab == kTabDrums || (s_ui->tab == kTabSample && (s_ui->steps || gridding()))) chooseLanes();
     const uint32_t k = contentKey();
     if (k != s_contentKey) {
         s_contentKey = k;
@@ -3463,6 +3745,7 @@ void tick(lv_timer_t*) {
             u.heldSeq = 0;
             for (int q = 0; q < kSeqs; ++q) u.editMask[q] = u.sliceMask[q] = 0;
             u.cutsRevSeen = u.view.cutsRev;
+            u.pitchRevSeen = u.view.sampleRev;
             std::copy(u.view.padRev, u.view.padRev + kPads, u.padRevSeen);
             applyKey();
             applyLevels();
@@ -3478,6 +3761,11 @@ void tick(lv_timer_t*) {
                 u.sliceMask[q] = 0;
             }
             if (toning()) closeTone(false);
+        }
+        if (u.pitchRevSeen != u.view.sampleRev) {     // another sample comes at its own pitch
+            u.pitchRevSeen = u.view.sampleRev;
+            for (SeqSound& q : u.meta.sound) q.samplePitch = 0;
+            applyLevels();
         }
         for (int p = 0; p < kPads; ++p) {        // another sound on a pad: the edit was of the one before
             if (u.padRevSeen[p] == u.view.padRev[p]) continue;
@@ -3560,12 +3848,16 @@ void tick(lv_timer_t*) {
         s_worker->beatTaken(u.loadingRev);
         u.loadingRev = 0;
     }
+    const int seqBefore = u.seqCur;
     if (u.st.gen != u.seqGen || u.st.current != u.seqCur) {
         s_engine->readSeq(u.st.current, *s_seq);
         u.seqGen = u.st.gen;
         u.seqCur = u.st.current;
         if (u.cursor >= steps()) u.cursor %= steps();
     }
+    if (u.st.current != seqBefore) dropSteps();
+    if (u.heardNote && (int32_t)(now - u.heardUntil) >= 0) hushRow();
+    if (gridding() && u.tab == kTabSample && !sliceCount()) leaveGrid();
     if (u.steps && u.tab == kTabSample && !sliceCount()) toggleSteps();
     u.step = (uint16_t)(u.st.tick / (kPpq / 4));
     if (now - u.meterAt >= 500) {
@@ -3669,6 +3961,12 @@ lv_obj_t* lv_CreateBeatFlow(lv_obj_t* parent, App*) {
     s_overlay = zone(s_screen, 0, 240, drawOverlay, nullptr);
     lv_obj_add_flag(s_overlay, LV_OBJ_FLAG_HIDDEN);
 
+    // The quick settings come down from the screen's edge: the bar they hang from is under this app.
+    lv_obj_t* edge = lv_obj_create(s_screen);
+    lv_obj_remove_style_all(edge);
+    lv_obj_set_size(edge, kW, 0);
+    crosspad_gui::statusbar_set_drawer_anchor(edge);
+
     // The encoder: one object, always editing, so a turn is a key here.
     s_input = lv_obj_create(s_screen);
     lv_obj_remove_style_all(s_input);
@@ -3703,13 +4001,17 @@ void lv_DestroyBeatFlow(lv_obj_t* root) {
         lv_timer_delete(s_timer);
         s_timer = nullptr;
     }
-    if (s_engine) cmd(CmdType::Stop);
+    if (s_engine) {
+        hushRow();
+        cmd(CmdType::Stop);
+    }
     if (s_player) s_player->master().releaseFx();
     if (s_ui->tab == kTabRec && tools()) tools()->releaseInput();
     if (toning()) closeTone(false);
     s_ui->tab = kTabDrums;
-    s_ui->steps = false;
+    s_ui->steps = s_ui->padSteps = false;
     s_ui->focus = Ref{};
+    crosspad_gui::statusbar_set_drawer_anchor(nullptr);
     crosspad_gui::ui_back_remove(s_backToken);
     s_backToken = 0;
     if (lv_indev_t* nav = crosspad_gui::getGuiPlatform().getNavigationEncoder()) lv_indev_restore_group(nav, s_prevGroup);

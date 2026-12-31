@@ -65,6 +65,7 @@ TEST_CASE("BeatFile: a beat comes back as it was saved", "[beatflow]") {
     m.sound[0].slice[5].mix = PadMix{60, 25, -7};
     m.sound[0].slice[7].mix.level = 80;             // its place in the mix alone
     m.sound[0].tone.v[kToneDrive] = 35;
+    m.sound[0].samplePitch = -5;
     m.sound[0].tone.v[kTonePitch] = -12;
     m.sound[0].tone.v[kToneTremolo] = 80;
     m.sound[0].sliceTones.own = 1u << 5 | 1u << 9;     // the second: the original
@@ -136,6 +137,7 @@ TEST_CASE("BeatFile: a beat comes back as it was saved", "[beatflow]") {
     CHECK_FALSE(n.sound[0].slice[7].edit.any());
     CHECK_FALSE(n.sound[0].slice[0].any());
     CHECK(n.sound[0].tone == m.sound[0].tone);
+    CHECK(n.sound[0].samplePitch == -5);
     CHECK(!n.spaceIn);
     CHECK(n.sound[0].sliceTones.own == m.sound[0].sliceTones.own);
     CHECK(n.sound[0].sliceTones.of(5, n.sound[0].tone) == m.sound[0].sliceTones.tone[5]);
@@ -446,6 +448,16 @@ TEST_CASE("SPACE: only the slice that sends rings, over the next one too, live, 
     CHECK(level(first, 8000, 20000) > 4 * level(second, 8000, 20000));
     CHECK(level(second, 56000, 68000) > 4 * level(first, 56000, 68000));
     CHECK(std::fabs(level(both, 8000, 20000) / level(first, 8000, 20000) - 1) < 0.2);
+
+    // The sample's pitch is in the render: an octave down the slice is twice as long, the other sequences' stay out of it.
+    job.look[0].samplePitch = -12;
+    const auto low = frozen(0, 0);
+    job.look[0].samplePitch = 0;
+    job.look[1].samplePitch = -12;
+    CHECK(level(dry, 5000, 9000) == 0);
+    CHECK(level(low, 5000, 9000) > 1000);
+    CHECK(level(low, 10000, 47000) == 0);
+    CHECK(level(frozen(0, 0), 5000, 9000) == 0);
 
     // Over the next one: a long tail under a slice that sends nothing.
     const auto hall = frozen(100, 0);

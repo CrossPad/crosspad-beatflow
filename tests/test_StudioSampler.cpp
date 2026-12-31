@@ -159,6 +159,31 @@ TEST_CASE("StudioSampler: a drum pad's mix is its own", "[beatflow]") {
     CHECK(std::fabs(last(1, 0) - full / 2) < 0.01f);
 }
 
+TEST_CASE("StudioSampler: the sample's pitch moves every slice, on top of its own, a sequence at a time", "[beatflow]") {
+    StudioRig r;
+    r.pad(kSample, 0, r.sound(std::vector<int16_t>(4000, 16000)), 0, 0, 1);
+    auto frames = [&](uint8_t pad, uint8_t seq) {
+        r.s.hush(kSample);
+        for (int i = 0; i < 4; ++i) r.block(256);
+        r.s.trigger(kSample, pad, 127, 0, seq);
+        int n = 0;
+        for (int b = 0; b < 80; ++b)
+            for (float x : r.block(256)) n += std::fabs(x) > 0.01f;
+        return n / 2;
+    };
+    crosspad::KitPad kp = r.pad(kSample, 1, r.sound(std::vector<int16_t>(4000, 16000)), 0, 0, 1);
+    kp.semitones = 12;
+    r.s.setPad(kSample, 1, kp);
+    const int asIs = frames(0, 0);
+    CHECK(std::abs(asIs - 4000) < 100);
+    r.s.setSamplePitch(-12, 0);
+    CHECK(std::abs(frames(0, 0) - 8000) < 200);
+    CHECK(std::abs(frames(1, 0) - 4000) < 100);       // its own octave up over it
+    CHECK(frames(0, 3) == asIs);
+    r.s.setSamplePitch(12, 3);
+    CHECK(std::abs(frames(0, 3) - 2000) < 100);
+}
+
 TEST_CASE("StudioSampler: a sequence follows another until it has pads of its own", "[beatflow]") {
     StudioRig r;
     const std::string loud = r.sound(std::vector<int16_t>(4000, 16000)), low = r.sound(std::vector<int16_t>(4000, 4000));

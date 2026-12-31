@@ -2315,6 +2315,7 @@ void Worker::fillLooks(ExportJob& job, const BeatMeta& meta) {
     for (uint8_t s = 0; s < kSeqs; ++s) {
         std::memcpy(job.look[s].eq, meta.sound[s].eq, sizeof job.look[s].eq);
         std::copy_n(meta.sound[s].pads, kPads, job.look[s].pads);
+        job.look[s].samplePitch = meta.sound[s].samplePitch;
         sendsOf(s, job.look[s].space);
     }
 }

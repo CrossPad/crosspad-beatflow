@@ -136,6 +136,7 @@ struct PadMix {
     bool operator==(const PadMix& o) const { return level == o.level && pan == o.pan && semis == o.semis; }
 };
 constexpr uint8_t kPadLevelMax = 150;
+constexpr int kSamplePitchMax = 12;   ///< semitones, SLICER's PITCH
 
 /// What EDIT changes of a pad's sound; the file it comes from stays as
 /// it is. What is not set is the kit's. Frames are the source file's.
@@ -207,6 +208,7 @@ struct SeqSound {
     SliceEdit  slice[kPads];
     Tone       tone;                         ///< the sample's FX
     SliceTones sliceTones;
+    int8_t     samplePitch = 0;              ///< every slice's, on top of its own: -12..12, live
 };
 
 struct ChainStep {

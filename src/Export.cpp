@@ -66,6 +66,7 @@ bool exportBeat(const ExportJob& job, const char* path, ExportProgress progress,
     player->setClickEnabled(false);
     for (uint8_t q = 0; q < kSeqs; ++q) {
         for (uint8_t p = 0; p < kPads; ++p) player->sampler().setPadMix(p, job.look[q].pads[p], q);
+        player->sampler().setSamplePitch(job.look[q].samplePitch, q);
         for (uint8_t t = 0; t < kTracks; ++t)
             for (uint8_t b = 0; b < kEqBands; ++b) player->setEq(t, b, job.look[q].eq[t][b], q);
         player->setSpace(job.look[q].space, q);
@@ -152,6 +153,7 @@ bool renderFreeze(const ExportJob& job, uint8_t track, FrozenAudio& out, const A
     if (!player->sampler().ok()) return fail("not enough memory to freeze");
     player->setClickEnabled(false);
     for (uint8_t p = 0; p < kPads; ++p) player->sampler().setPadMix(p, job.look[job.seq].pads[p], job.seq);
+    player->sampler().setSamplePitch(job.look[job.seq].samplePitch, job.seq);
     for (uint8_t t = 0; t < kTracks; ++t) player->setLevel(t, t == track ? 1.0f : 0.0f);
     if (job.sounds[track]) player->sampler().load(track, *job.sounds[track]);
     if (track == kSample && hasSpace(job, job.seq)) {

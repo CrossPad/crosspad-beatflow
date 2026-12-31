@@ -26,6 +26,7 @@ struct ExportJob {
     struct Look {
         int8_t  eq[kTracks][kEqBands] = {};               ///< the export's; a freeze is before the equalizer
         PadMix  pads[kPads];
+        int8_t  samplePitch = 0;
         uint8_t space[BeatPlayer::kSends] = {};           ///< SLICER's SPACE, what each slice sends; a freeze of its track has it in it
     } look[kSeqs];                                        ///< a sequence each
     MasterSettings master;

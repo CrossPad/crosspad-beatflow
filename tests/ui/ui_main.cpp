@@ -146,6 +146,15 @@ struct Rig {
         while (keyAt(s_ui->tab, at) != i) ++at;
         tap((2 * at + 1) * kW / n / 2, 188);
     }
+    /// STEPS held: the encoder's steps.
+    void holdSteps() {
+        const int n = keyCount(s_ui->tab);
+        int at = 0;
+        while (keyAt(s_ui->tab, at) != kKeySteps) ++at;
+        down((2 * at + 1) * kW / n / 2, 188);
+        run(600);
+        up();
+    }
     void tab(int i) { tap(i * kW / kTabCount + 22, 224); }
     void turnTo(Ref to) {
         for (int i = 0; i < 60 && !(s_ui->focus == to); ++i) encoderTurn(1);
@@ -246,9 +255,49 @@ int main(int argc, char** argv) {
     static guitest::FakeFwService fw;
     crosspad_gui::setFwViewService(&fw);
 
+    // The launcher's status bar, under the app as on the board: the quick settings hang from it.
+    lv_obj_t* launcher = lv_obj_create(nullptr);
+    crosspad_gui::statusbar_set_drawer_enabled(true);
+    lv_CreateStatusBar(launcher);
+
     lv_obj_t* root = lv_CreateBeatFlow(r.f.screen, nullptr);
     r.idle();
     r.run(3000);   // the toasts go
+    CHECK(crosspad_gui::statusbar_toggle_drawer());
+    r.run(1000);
+    {
+        lv_obj_t* panel = lv_obj_get_child(lv_layer_top(), -1);
+        lv_area_t a;
+        lv_obj_get_coords(panel, &a);
+        CHECK(a.x1 == 0 && a.y1 == 0 && lv_area_get_width(&a) == kW && a.y2 > 60 && a.y2 < 240);   // from the edge down
+        r.shot(shots, "0_quick_settings");
+        crosspad_gui::statusbar_close_drawer();
+        r.run(1000);
+        CHECK(!crosspad_gui::statusbar_drawer_is_open());
+        // The battery opens them too, by the encoder and by a finger; the encoder comes back to it.
+        r.turnTo({Obj::Battery, 0});
+        CHECK(s_ui->focus == (Ref{Obj::Battery, 0}));
+        r.run(100);
+        r.shot(shots, "0_battery");
+        encoderClick();
+        r.run(1000);
+        CHECK(crosspad_gui::statusbar_drawer_is_open() && s_ui->picker == Picker::None);
+        crosspad_gui::statusbar_close_drawer();
+        r.run(1000);
+        lv_indev_t* nav = crosspad_gui::getGuiPlatform().getNavigationEncoder();
+        CHECK(!nav || (lv_indev_get_group(nav) == s_group && lv_group_get_editing(s_group)));
+        CHECK(!crosspad_gui::statusbar_drawer_is_open());
+        r.tap(296, 20);
+        r.run(1000);
+        CHECK(crosspad_gui::statusbar_drawer_is_open());
+        crosspad_gui::statusbar_close_drawer();
+        r.run(1000);
+        crosspad_gui::statusbar_set_drawer_enabled(false);
+        r.tap(296, 20);                            // off in Settings: MENU
+        CHECK(s_ui->picker == Picker::Menu);
+        closeOverlay();
+        s_ui->focus = Ref{};
+    }
     Ui& u = *s_ui;
     CHECK(u.metro.countIn == 1);
     u.metro.countIn = 0;                           // it has a part of its own below
@@ -617,8 +666,8 @@ int main(int argc, char** argv) {
         r.tab(kTabDrums);
         r.press(3);
         const int n = events(kDrums);
-        r.key(kKeySteps);
-        CHECK(u.steps && u.cursor == 0 && u.drumSel == 3);
+        r.holdSteps();
+        CHECK(u.steps && !gridding() && u.cursor == 0 && u.drumSel == 3 && s_padsDo.load() == kDrums);
         encoderTurn(5);
         encoderClick();
         r.run(100);
@@ -653,7 +702,7 @@ int main(int argc, char** argv) {
 
         r.tab(kTabBass);
         r.press(2, 100);
-        r.key(kKeySteps);
+        r.holdSteps();
         const int b = events(kBass);
         encoderTurn(9 - u.cursor);
         r.slide(290, 54, 300);                     // LEN, before the note is there
@@ -669,9 +718,141 @@ int main(int argc, char** argv) {
         CHECK(events(kBass) == b);
         r.tab(kTabSample);
         CHECK(!u.steps);
-        r.key(kKeySteps);
+        r.holdSteps();
         r.run(3000);
         r.shot(shots, "16_steps_slicer");
+        r.key(kKeySteps);
+        CHECK(!u.steps && !gridding());
+
+        // STEPS on the pads: the bar's sixteen for the chosen sound, step 1 on pad 1; the screen stays DRUMS'.
+        r.tab(kTabDrums);
+        r.press(9);
+        const int keys = keyCount(kTabDrums);
+        r.key(kKeySteps);
+        CHECK(gridding() && !u.steps && keyCount(kTabDrums) == keys && u.drumSel == 9 && s_padsDo.load() == kPadsScreen);
+        CHECK(barFirst() == 0 && steps() == 32 && chipText() == "BAR 1 / 2" && stepsShown() == 32);
+        const int g = events(kDrums);
+        u.stepVel = 100;
+        for (uint8_t p : {0, 4, 8, 12}) r.press(p);
+        r.run(100);
+        CHECK(events(kDrums) == g + 4 && u.drumSel == 9);
+        for (int p : {0, 4, 8, 12}) CHECK(eventAt(p) && eventAt(p)->vel == 100 && eventAt(p)->tick == p * kStepTicks);
+        CHECK(!eventAt(1));
+        r.run(100);
+        CHECK(u.leds[4] == rowColor() && u.leds[5] == 0);
+        r.press(4);                                // once more: gone when let go
+        r.run(100);
+        CHECK(events(kDrums) == g + 3 && !eventAt(4));
+        s_padLogic->onPadPress(r.f.padManager, 2, 110);   // two fingers, one over the other: both are set
+        r.run(50);
+        s_padLogic->onPadPress(r.f.padManager, 3, 110);
+        r.run(50);
+        s_padLogic->onPadRelease(r.f.padManager, 2);
+        s_padLogic->onPadRelease(r.f.padManager, 3);
+        r.run(100);
+        CHECK(events(kDrums) == g + 5);
+        s_padLogic->onPadPress(r.f.padManager, 8, 110);   // held and turned: how hard, and it stays
+        r.run(50);
+        for (int k = 0; k < 6; ++k) encoderTurn(-1);
+        r.run(50);
+        CHECK(chipText() == "VEL 70");
+        s_padLogic->onPadRelease(r.f.padManager, 8);
+        r.run(100);
+        CHECK(eventAt(8) && eventAt(8)->vel == 70 && events(kDrums) == g + 5 && u.drumSel == 9);
+        r.run(3000);
+        r.shot(shots, "14_pads_steps_drums");
+        encoderTurn(1);                            // another sound; the click: the next bar
+        CHECK(u.drumSel == 10 && !eventAt(0));
+        encoderTurn(-1);
+        CHECK(u.drumSel == 9 && eventAt(0));
+        encoderClick();
+        CHECK(barFirst() == 16);
+        r.press(1);
+        r.run(100);
+        CHECK(eventAt(17) && !eventAt(1));
+        r.tap(180, 54);                            // BAR in the head
+        CHECK(barFirst() == 0);
+        // A touch on a row: its sound, and the bar under the finger; no step is changed by it.
+        const int before = events(kDrums);
+        int other = 0;
+        while (other < 2 && s_lanes[other].id == u.drumSel) ++other;
+        const int pick = s_lanes[other].id;
+        r.tap(kLaneNameW + 200, kContentY + other * 25 + 10);
+        r.run(100);
+        CHECK(u.drumSel == pick && barFirst() == 16 && events(kDrums) == before);
+        encoderClick();
+        // While it plays, and out again.
+        cmd(CmdType::Play);
+        r.run(300);
+        const bool was13 = eventAt(13) != nullptr;
+        r.press(13);
+        r.run(100);
+        CHECK((eventAt(13) != nullptr) != was13);
+        r.run(1200);
+        r.shot(shots, "14_pads_steps_play");
+        cmd(CmdType::Stop);
+        r.run(100);
+        r.press(13);
+        r.run(100);
+        CHECK((eventAt(13) != nullptr) == was13 && events(kDrums) == before);
+        r.key(kKeySteps);                          // the pads play again
+        CHECK(!gridding() && s_padsDo.load() == kDrums);
+        r.press(9);
+        r.key(kKeySteps);
+        r.key(0);                                  // REC records what is played
+        r.run(50);
+        CHECK(!gridding() && s_padsDo.load() == kDrums && u.st.rec == kDrums);
+        cmd(CmdType::Stop);
+        r.run(100);
+        r.key(kKeySteps);
+        r.key(kKeyEdit);
+        CHECK(!gridding() && editing());
+        togglePadEdit();
+        r.key(kKeySteps);
+        onPowerBack(nullptr);
+        CHECK(!gridding() && u.confirm == Confirm::None);
+        u.drumSel = 9;
+        r.key(keyCount(kTabDrums) - 2);            // CLEAR PAD: that sound's alone
+        r.run(100);
+        CHECK(events(kDrums) == g);
+
+        // Slices: their rows stand there while the pads are the steps.
+        r.tab(kTabSample);
+        r.key(kKeySteps);
+        CHECK(gridding());
+        r.run(3000);
+        r.shot(shots, "16_pads_steps_slicer");
+        r.key(kKeySteps);
+
+        // Notes: held, and a pad after it, a long one; struck inside, it ends there.
+        r.tab(kTabBass);
+        CHECK(!gridding());
+        r.press(2, 100);
+        r.key(kKeySteps);
+        u.stepLen = 1;
+        u.cursor = 0;
+        const int b2 = events(kBass);
+        int free = 0;
+        while (eventAt(free) || tailAt(free) || eventAt(free + 1) || eventAt(free + 2) || eventAt(free + 3)) ++free;
+        CHECK(free < 13);
+        s_padLogic->onPadPress(r.f.padManager, (uint8_t)free, 110);
+        r.run(100);
+        CHECK(u.heardNote != 0);
+        r.run(300);
+        CHECK(u.heardNote == 0);                   // heard, and let go
+        r.press((uint8_t)(free + 3));
+        s_padLogic->onPadRelease(r.f.padManager, (uint8_t)free);
+        r.run(100);
+        CHECK(events(kBass) == b2 + 1 && eventAt(free) && stepLenOf(eventAt(free)) == 4 && tailAt(free + 3));
+        r.run(3000);
+        r.shot(shots, "15_pads_steps_808");
+        r.press((uint8_t)(free + 2));
+        r.run(100);
+        CHECK(events(kBass) == b2 + 1 && stepLenOf(eventAt(free)) == 2 && !tailAt(free + 2));
+        r.press((uint8_t)free);
+        r.run(100);
+        CHECK(events(kBass) == b2);
+        u.stepLen = 1;
         r.key(kKeySteps);
 
         // Note repeat: a touch turns it on and off, a slide and the encoder choose it.
@@ -719,7 +900,7 @@ int main(int argc, char** argv) {
         CHECK(!s_padsRepeat.load());
         r.tab(kTabBass);
         CHECK(s_padsRepeat.load());
-        r.key(kKeySteps);
+        r.holdSteps();
         CHECK(!s_padsRepeat.load() && u.repeat == 4);
         r.key(kKeySteps);
         r.tap(270, 54);
@@ -1038,6 +1219,68 @@ int main(int argc, char** argv) {
     CHECK(sliceCount() == 16);
     r.run(3000);
     r.shot(shots, "28_slicer_keys");
+
+    // PITCH in the head: the whole sample's, heard at once; the sequence's own, gone with another sample.
+    {
+        const Ref pitch{Obj::Chip, kChipPitch};
+        CHECK(valueOf(pitch).ok() && valueOf(pitch).v == 0);
+        r.press(1);
+        r.run(1500);
+        const uint32_t before = saveKey();
+        u.focus = pitch;
+        encoderClick();
+        CHECK(u.edit);
+        r.peak = 0;
+        encoderTurn(-3);
+        r.run(200);
+        CHECK(r.peak > 0.02f);
+        CHECK(snd().samplePitch == -3 && saveKey() != before);
+        r.run(3000);
+        r.shot(shots, "28_slicer_pitch");
+        encoderTurn(40);
+        CHECK(snd().samplePitch == kSamplePitchMax);
+        r.run(3000);
+        r.shot(shots, "28_slicer_pitch_max");
+        encoderClick();
+        CHECK(!u.edit);
+        CHECK(u.meta.sound[(u.st.current + 1) % kSeqs].samplePitch == 0);
+        // VOL: the fader of the track in MIX.
+        const Ref vol{Obj::Chip, kChipVol};
+        const uint8_t level = u.meta.level[kSample];
+        u.focus = vol;
+        encoderClick();
+        encoderTurn(-100);
+        CHECK(u.edit && u.meta.level[kSample] == 0);
+        r.run(1500);
+        r.peak = 0;
+        r.press(1);
+        r.run(300);
+        CHECK(r.peak < 0.001f);
+        r.shot(shots, "28_slicer_vol");
+        encoderTurn(100);
+        r.run(200);
+        CHECK(u.meta.level[kSample] == 100 && r.peak > 0.02f);
+        encoderClick();
+        r.tap(208, 53);                            // a finger takes hold of it
+        CHECK(u.focus == vol);
+        u.edit = false;
+        setValue(vol, level);
+        u.focus = pitch;
+        s_worker->rechop(ChopMode::Equal8);
+        r.idle();
+        r.run(100);
+        CHECK(sliceCount() == 8 && snd().samplePitch == kSamplePitchMax);   // new cuts of the same sample keep it
+        r.key(kKeyEdit);
+        CHECK(!valueOf(pitch).ok());
+        r.key(kEdDone);
+        s_worker->rechop(ChopMode::Equal16);
+        r.idle();
+        s_worker->loadSample((sd / "SAMPLES/Loop A.wav").string());
+        r.idle();
+        r.run(100);
+        CHECK(sliceCount() == 16 && snd().samplePitch == 0);
+        r.run(3000);
+    }
     r.press(2);
     const crosspad::KitPad asCut = s_player->sampler().padNow(kSample, 2);
     r.key(kKeyEdit);

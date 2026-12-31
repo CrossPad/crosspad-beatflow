@@ -355,7 +355,7 @@ void StudioSampler::play(const Queued& q) {
     if (engine(q.track)->kit() != &l.kit[q.track]) engine(q.track)->setKit(&l.kit[q.track]);
     if (q.track == kSample) {
         if (slices_->previewBusy()) slices_->previewStop();
-        slices_->noteOn(q.id, q.vel);
+        slices_->noteOn(q.id, q.vel, sampleSemis_[q.seq].load(std::memory_order_relaxed));
         return;
     }
     playing_.store(q.seq, std::memory_order_relaxed);

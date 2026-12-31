@@ -11,12 +11,12 @@ firmware kit.
   take recorded onto a pad while it is held. EDIT trims, filters, reverses and
   tunes each pad.
 - **SLICER:** a sample cut into up to 16 slices: even, AUTO, or by hand on the
-  pads while it plays. FX (drive, crush, lo-fi, a real reverb, chorus,
+  pads while it plays. PITCH moves the whole sample, live. FX (drive, crush, lo-fi, a real reverb, chorus,
   flanger, phaser, tremolo, pitch) on all of it or on single slices.
 - **808 and PITCH:** Pitch Play's instruments, any WAV, or a sound recorded on
   the spot, in one key and scale.
 - **SEQ:** eight sequences of 1 to 8 bars and a chain. Overdub, undo,
-  quantize, swing, steps with the encoder, note repeat, a count-in. Each
+  quantize, swing, steps on the pads or with the encoder, note repeat, a count-in. Each
   sequence has its own FX, EDIT, pad mix and EQ.
 - **MIX:** faders, a 3-band EQ a track, a pad mixer, a MASTER and sixteen
   effects held on the pads.

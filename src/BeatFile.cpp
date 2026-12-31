@@ -97,6 +97,10 @@ static std::string soundJson(const SeqSound& snd, const BeatMeta& meta, bool nam
         knobs(snd.tone);
     }
     o += ']';
+    if (meta.hasSample && snd.samplePitch) {
+        std::snprintf(num, sizeof num, ",\n  \"sample_pitch\": %d", snd.samplePitch);
+        o += num;
+    }
     return o;
 }
 
@@ -231,6 +235,7 @@ static void readSound(JsonObjectConst doc, SeqSound& snd, BeatMeta* meta) {
         snd.sliceTones.own |= (uint16_t)(1u << p);
     }
     toneOf(doc["tone"].as<JsonArrayConst>(), snd.tone);
+    snd.samplePitch = (int8_t)std::clamp<int>(doc["sample_pitch"] | 0, -kSamplePitchMax, kSamplePitchMax);
 }
 
 bool parseBeatJson(const std::string& text, BeatData& beat, BeatMeta& meta, std::string* why) {

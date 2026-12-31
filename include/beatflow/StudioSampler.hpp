@@ -86,6 +86,8 @@ public:
 
     /// Any thread: drum pad @p pad's mix.
     [[gnu::cold]] void setPadMix(uint8_t pad, const PadMix& m, uint8_t seq = 0);
+    /// Every slice of @p seq this many semitones up or down, faster or slower with it; from the next hit.
+    void setSamplePitch(int8_t semis, uint8_t seq = 0) { if (seq < kSeqs) sampleSemis_[seq].store(semis, std::memory_order_relaxed); }
     /// Where the whole sample sounds now, in its frames; -1 when it does not.
     int32_t wholeAt() const { return wholeAt_.load(std::memory_order_relaxed); }
     /// The render is over its budget: no voice more than sound now.
@@ -158,6 +160,7 @@ private:
     void (*grow_)(uint32_t) = nullptr;
     std::atomic<uint8_t> level_[kSeqs][kPads];
     std::atomic<int8_t>  pan_[kSeqs][kPads] = {}, semis_[kSeqs][kPads] = {};
+    std::atomic<int8_t>  sampleSemis_[kSeqs] = {};
 
     std::atomic<float> wholeStep_{1.0f};
     double wholePos_ = 0;
