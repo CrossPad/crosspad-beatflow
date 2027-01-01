@@ -691,7 +691,7 @@ void stepDown(uint8_t pad) {
     if (!eventAt(at))
         if (const Event* e = tailAt(at)) {       // a long note ends where it is struck
             const int from = e->tick / kStepTicks;
-            u.cursor = from;
+            u.cursor = std::max(from, barFirst());   // it may begin in the bar before: the pads stay this one's
             setStepAt(from, e->vel, at - from);
             return;
         }
@@ -2503,7 +2503,8 @@ void padOnScreen(const PadEv& ev) {
     Ui& u = *s_ui;
     const uint8_t pad = ev.pad;
     if (!ev.vel) {
-        if (gridding()) stepUp(pad);
+        if (gridding() && overlayOpen()) dropSteps();        // let go under a list: the step stays as it was
+        else if (gridding()) stepUp(pad);
         if (u.recIn == RecIn::Recording && u.recPad == pad) {
             if (nowMs() - u.recStart < kTapMs) {      // a tap: the pad as it is
                 u.recDrop = true;
@@ -2515,6 +2516,12 @@ void padOnScreen(const PadEv& ev) {
     }
     u.flashAt[pad] = nowMs();
     ++u.padHits;
+    /* A list or a question over the screen: a pad still chooses the sound the list is for,
+     * but writes no step, cut, take, sequence or mute unseen under it. */
+    if (overlayOpen() && (gridding() || u.handCut || u.tab == kTabRec || u.tab == kTabSeq || (u.tab == kTabMix && u.page != kPagePads))) {
+        dropSteps();
+        return;
+    }
     if (u.handCut) {
         if (ev.whole <= 0 || u.hand.count >= Slices::kMax) return;
         if ((uint32_t)ev.whole > u.hand.start[u.hand.count - 1] + 512) u.hand.start[u.hand.count++] = (uint32_t)ev.whole;

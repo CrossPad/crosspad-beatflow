@@ -1,7 +1,7 @@
 {
   "name": "Beat Flow",
   "id": "beatflow",
-  "version": "0.14.0",
+  "version": "0.14.1",
   "description": "Beat Flow: a beat in a few minutes on one loop, from what the studio's apps make -- a kit's drums, a take from the Recorder or a Slicer kit on the pads, an 808 and a Pitch Play instrument in one scale; eight sequences and a chain, overdub with undo, played by CrossPad Studio's engines, saved to BEATS by itself; the one app of the beatflow firmware kit",
   "category": "music",
   "icon": "beatflow.png",
@@ -17,6 +17,7 @@
     "crosspad-gui": ">=2.26.0,<3.0.0"
   },
   "changelog": [
+    "0.14.1: STEPS on the pads: with MENU, a list or a question over the screen the pads no longer set or take out steps under it, and SEQ's, REC's and MIX's pads change nothing there either. On 808 and PITCH a note from the bar before, struck where it still sounds, ends there without the pads going back to that bar",
     "0.14.0: a beat can be renamed: MENU, Beat name, or the first row of the list of beats. Its folder on the card is renamed with it, with its exports and samples; a name another beat has is refused",
     "0.13.1: an export with DUB in it rings for 8 s instead of being cut after 4, and every export fades out at its end",
     "0.13.0: the effects are recorded into the sequence: MIX / EFFECTS, REC, hold the pads. They play with the loop from the next pass on, on the grid when Q is set, each with the AMOUNT it had, also in the export; a dot marks those the sequence has. UNDO takes the last pass back, CLEAR all of them",

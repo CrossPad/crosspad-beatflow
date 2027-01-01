@@ -878,7 +878,72 @@ int main(int argc, char** argv) {
         r.run(100);
         CHECK(events(kBass) == b2);
         u.stepLen = 1;
+
+        // A note from the bar before that sounds into this one, struck: it ends there, and the pads stay this bar's.
+        CHECK(steps() == 32);
+        for (int at = 14; at < 22; ++at) CHECK(!eventAt(at) && !tailAt(at));
+        setStepAt(14, 100, 4);
+        r.run(100);
+        CHECK(events(kBass) == b2 + 1 && tailAt(17));
+        u.cursor = 0;
+        encoderClick();
+        CHECK(barFirst() == 16 && chipText() == "BAR 2 / 2");
+        r.press(1);
+        r.run(100);
+        CHECK(barFirst() == 16 && chipText() == "BAR 2 / 2");
+        CHECK(events(kBass) == b2 + 1 && stepLenOf(eventAt(14)) == 3 && !tailAt(17));
+        r.press(5);                                // the next pad: a step of the bar that is shown
+        r.run(100);
+        CHECK(eventAt(21) && !eventAt(5) && events(kBass) == b2 + 2);
+
+        // A list or a question over the screen: the pads write nothing under it, and a step held when it came stays.
+        const auto under = [&](const char* what, auto open) {
+            const int had = events(kBass);
+            s_padLogic->onPadPress(r.f.padManager, 5, 110);   // step 21, there: a tap would take it out
+            r.run(50);
+            open();
+            r.run(50);
+            s_padLogic->onPadRelease(r.f.padManager, 5);
+            r.press(9);                            // an empty one
+            r.press(5);
+            r.run(100);
+            if (!(overlayOpen() && events(kBass) == had && eventAt(21) && !eventAt(25))) {
+                ++g_failed;
+                std::printf("FAILED: pads wrote steps under %s (%d events, were %d)\n", what, events(kBass), had);
+            }
+            closeOverlay();
+            r.run(50);
+            CHECK(gridding() && barFirst() == 16 && !u.stepHeld);
+            if (eventAt(25)) setStepAt(25, 0, 1);
+            if (!eventAt(21)) setStepAt(21, 100, 1);
+            r.run(100);
+        };
+        under("MENU", [] { openPicker(Picker::Menu); });
+        under("the list of beats", [] { openPicker(Picker::Beat); });
+        under("the list of 808s", [] { openPicker(Picker::Bass); });
+        under("a question", [&] { u.confirm = Confirm::NewBeat; });
+        r.press(5);                                // and with it gone they write again
+        r.run(100);
+        CHECK(!eventAt(21) && events(kBass) == b2 + 1);
+        setStepAt(14, 0, 1);
+        r.run(100);
+        CHECK(events(kBass) == b2);
+        u.cursor = 0;
         r.key(kKeySteps);
+
+        // SEQ's pads choose, mute and clear: not under a list either.
+        {
+            r.tab(kTabSeq);
+            const int cur = u.st.current;
+            const bool muted = u.st.mute[0];
+            openPicker(Picker::Menu);
+            r.press((uint8_t)(cur ? 0 : 1));
+            r.press(8);
+            r.run(100);
+            CHECK(u.st.current == cur && u.st.mute[0] == muted && u.picker == Picker::Menu);
+            closeOverlay();
+            r.tab(kTabBass);
+        }
 
         // Note repeat: a touch turns it on and off, a slide and the encoder choose it.
         r.tab(kTabDrums);
