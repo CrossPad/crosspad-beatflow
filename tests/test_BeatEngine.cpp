@@ -1,10 +1,12 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "beatflow/BeatEngine.hpp"
 
 #include <atomic>
 #include <chrono>
 #include <memory>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -161,6 +163,203 @@ TEST_CASE("BeatEngine: the chain plays each step its repeats", "[beatflow]") {
         seen.push_back(r.e->status().current);
     }
     CHECK(seen == std::vector<uint8_t>{0, 0, 1, 0, 0, 1});
+}
+
+namespace {
+/// The chain as "A2 B1".
+std::string song(const BeatEngine& e) {
+    ChainStep c[kChainMax];
+    std::string s;
+    for (int i = 0, n = e.readChain(c); i < n; ++i) s += std::string(i ? " " : "") + (char)('A' + c[i].seq) + std::to_string(c[i].repeats);
+    return s;
+}
+bool used(const BeatEngine& e, int s) {
+    BeatEngine::SeqInfo i;
+    e.readSeqInfo(s, i);
+    return i.used;
+}
+} // namespace
+
+TEST_CASE("BeatEngine: a sequence deleted takes its blocks along and UNDO brings all of it back", "[beatflow]") {
+    Rig r;
+    r.step(kDrums, 0, 3, 100);
+    r.cmd(CmdType::NewSeq);                                // B, of one bar, with a hit of its own
+    r.cmd(CmdType::SetBars, 1, 1);
+    r.step(kDrums, 96, 5, 90);
+    r.cmd(CmdType::NewSeq);                                // C
+    for (uint8_t s : {0, 1, 0, 2, 1}) r.cmd(CmdType::ChainAdd, s, 2);
+    r.run(1);
+    REQUIRE(song(*r.e) == "A2 B2 A2 C2 B2");
+    r.cmd(CmdType::Select, 1);
+    r.cmd(CmdType::DeleteSeq, 1);
+    r.run(1);
+    CHECK(!used(*r.e, 1));
+    CHECK(song(*r.e) == "A4 C2");                          // what stood either side of it is one block
+    CHECK(r.e->status().current == 0);                     // stopped: the first there is
+    auto saved = std::make_unique<BeatData>();
+    r.e->readBeat(*saved);
+    CHECK((!saved->seqs[1].used && saved->seqs[1].empty()));   // none of it on the card
+    r.cmd(CmdType::Undo);
+    r.run(1);
+    CHECK(used(*r.e, 1));
+    CHECK(song(*r.e) == "A2 B2 A2 C2 B2");
+    CHECK(r.e->status().current == 1);
+    CHECK(r.e->status().bars == 1);
+    Seq s;
+    REQUIRE(r.e->readSeq(1, s));
+    CHECK(s.tracks[kDrums].count == 2);
+
+    // Another takes its place: it is that one UNDO takes away, and the old one does not come back.
+    r.cmd(CmdType::DeleteSeq, 1);
+    r.cmd(CmdType::Select, 0);
+    r.cmd(CmdType::NewSeq);
+    r.run(1);
+    CHECK((used(*r.e, 1) && r.e->status().current == 1));
+    r.cmd(CmdType::Undo);
+    r.run(1);
+    CHECK(!used(*r.e, 1));
+    r.cmd(CmdType::Undo);                                  // B's last ChainAdd: without B
+    r.run(1);
+    CHECK(!used(*r.e, 1));
+    CHECK(song(*r.e) == "A4 C2");
+    // The last one stays.
+    r.cmd(CmdType::DeleteSeq, 0);
+    r.cmd(CmdType::DeleteSeq, 2);
+    r.run(1);
+    CHECK((!used(*r.e, 0) && used(*r.e, 2) && r.e->status().current == 2));
+    // Saved and opened: it starts with the one there is.
+    r.e->readBeat(*saved);
+    Cmd c;
+    c.type = CmdType::Load;
+    c.ptr = saved.get();
+    r.e->pushCmd(c);
+    r.run(1);
+    CHECK((!used(*r.e, 0) && r.e->status().current == 2));
+}
+
+TEST_CASE("BeatEngine: deleted while it plays, the next one comes in from its start", "[beatflow]") {
+    Rig r;
+    r.cmd(CmdType::SetBars, 0, 1);
+    r.cmd(CmdType::NewSeq);                                // B and C as A
+    r.cmd(CmdType::NewSeq);
+    r.cmd(CmdType::Select, 0);
+    SECTION("the song's next") {
+        for (uint8_t s : {0, 2, 1}) r.cmd(CmdType::ChainAdd, s, 1);
+        r.cmd(CmdType::Chain, 0, 1);
+        r.cmd(CmdType::Play);
+        r.run(1);
+        const uint64_t start = r.rec.base - Rig::kBlock;
+        r.runTo(start + kBar + kBar / 2);
+        REQUIRE(r.e->status().current == 2);
+        r.cmd(CmdType::DeleteSeq, 2);
+        r.run(1);
+        CHECK((r.e->status().current == 1 && r.e->status().tick < 2 && r.e->status().chainPos == 1));
+        r.runTo(r.rec.base + kBar);
+        CHECK((r.e->status().current == 0 && r.e->status().chainPos == 0));
+    }
+    SECTION("the one queued") {
+        r.cmd(CmdType::Play);
+        r.run(1);
+        r.cmd(CmdType::Queue, 2);
+        r.cmd(CmdType::DeleteSeq, 0);
+        r.run(1);
+        CHECK((r.e->status().current == 2 && r.e->status().queued == -1));
+        r.cmd(CmdType::Queue, 1);
+        r.cmd(CmdType::DeleteSeq, 1);
+        r.run(1);
+        CHECK((r.e->status().queued == -1 && r.e->status().playing));
+    }
+    SECTION("what is recorded ends with it") {
+        r.cmd(CmdType::Record, kDrums);
+        r.run(20);
+        r.hit(kDrums, 3, 100);
+        r.run(1);
+        r.cmd(CmdType::DeleteSeq, 0);
+        r.run(1);
+        CHECK((r.e->status().rec == -1 && r.e->status().playing && r.e->status().current == 1));
+        r.cmd(CmdType::Undo);                              // the sequence, then the hit
+        r.run(1);
+        Seq s;
+        r.e->readSeq(0, s);
+        CHECK((used(*r.e, 0) && s.tracks[kDrums].count == 1));
+        r.cmd(CmdType::Undo);
+        r.run(1);
+        r.e->readSeq(0, s);
+        CHECK(s.tracks[kDrums].count == 0);
+    }
+}
+
+TEST_CASE("BeatEngine: a block of the chain is repeated, moved and taken out, each an UNDO step", "[beatflow]") {
+    Rig r;
+    r.cmd(CmdType::SetBars, 0, 1);
+    r.cmd(CmdType::NewSeq);
+    r.cmd(CmdType::NewSeq);
+    for (uint8_t s : {0, 1, 0, 2}) r.cmd(CmdType::ChainAdd, s, 1);
+    r.run(1);
+    REQUIRE(song(*r.e) == "A1 B1 A1 C1");
+    r.cmd(CmdType::ChainRepeats, 1, 4);
+    r.cmd(CmdType::ChainMove, 1, 2);
+    r.run(1);
+    CHECK(song(*r.e) == "A1 A1 B4 C1");
+    r.cmd(CmdType::ChainRepeats, 2, 0);
+    r.run(1);
+    CHECK(song(*r.e) == "A1 A1 C1");
+    r.cmd(CmdType::ChainClear);
+    r.run(1);
+    CHECK(song(*r.e).empty());
+    for (const char* was : {"A1 A1 C1", "A1 A1 B4 C1", "A1 B4 A1 C1", "A1 B1 A1 C1", "A1 B1 A1"}) {
+        r.cmd(CmdType::Undo);
+        r.run(1);
+        CHECK(song(*r.e) == was);
+    }
+    // While it plays: the block on is made longer, then taken out, and the one after it comes at its end.
+    r.cmd(CmdType::Chain, 0, 1);
+    r.cmd(CmdType::Play);
+    r.run(1);
+    const uint64_t start = r.rec.base - Rig::kBlock;
+    CHECK(r.e->status().chainLeft == 1);
+    r.cmd(CmdType::ChainRepeats, 0, 2);
+    r.runTo(start + kBar + 100);
+    CHECK((r.e->status().current == 0 && r.e->status().chainPos == 0 && r.e->status().chainLeft == 1));
+    r.cmd(CmdType::ChainRepeats, 0, 0);
+    r.run(1);
+    CHECK((r.e->status().current == 0 && r.e->status().chainLeft == 0));
+    r.runTo(start + 2 * kBar + 100);
+    CHECK((r.e->status().current == 1 && r.e->status().chainPos == 0));
+    // More edits than there are steps of UNDO, and random ones: always a chain of sequences there are.
+    uint32_t x = GENERATE(7u, 8u, 9u, 10u);
+    auto rnd = [&x](uint32_t n) { x = x * 1664525u + 1013904223u; return (uint8_t)((x >> 16) % n); };
+    static constexpr CmdType kOps[] = {CmdType::ChainAdd, CmdType::ChainRepeats, CmdType::ChainMove, CmdType::DeleteSeq, CmdType::NewSeq,
+                                       CmdType::Undo, CmdType::CopySeq, CmdType::Chain, CmdType::Queue, CmdType::Double, CmdType::ChainAdd, CmdType::Undo,
+                                       CmdType::ChainClear, CmdType::Play, CmdType::Stop, CmdType::Record, CmdType::SetBars};
+    for (int i = 0; i < 20000; ++i) {
+        const CmdType op = kOps[rnd(sizeof kOps / sizeof *kOps)];
+        const uint8_t a = op == CmdType::NewSeq ? 0 : op == CmdType::Record ? rnd(kTracks + 1) : rnd(8), b = op == CmdType::Chain ? rnd(2) : op == CmdType::SetBars ? 1 : rnd(8);
+        if ((op == CmdType::Queue || op == CmdType::ChainAdd || op == CmdType::Double || op == CmdType::SetBars) && !used(*r.e, a)) continue;
+        if (op == CmdType::CopySeq && !used(*r.e, a)) continue;
+        r.cmd(op, a, b);
+        if (rnd(3) == 0) r.hit(rnd(kTracks), rnd(16), 100);
+        r.run(1 + rnd(4) * 40);
+        const auto st = r.e->status();
+        ChainStep c[kChainMax];
+        const int n = r.e->readChain(c);
+        bool ok = used(*r.e, st.current) && (st.queued < 0 || used(*r.e, st.queued)) && (!st.chainOn || n) && (!n || st.chainPos < n);
+        for (int k = 0; k < n; ++k) ok &= used(*r.e, c[k].seq) && c[k].repeats >= 1 && c[k].repeats <= 16;
+        if (st.playing && st.chainOn && st.chainLeft) ok &= c[st.chainPos].seq == st.current && st.chainLeft <= c[st.chainPos].repeats;
+        INFO("step " << i << " op " << (int)op << " a " << (int)a << " b " << (int)b << " song " << song(*r.e) << " pos " << (int)st.chainPos << " left " << (int)st.chainLeft << " cur " << (int)st.current << " queued " << (int)st.queued << " on " << st.chainOn << " used "
+             << used(*r.e, 0) << used(*r.e, 1) << used(*r.e, 2) << used(*r.e, 3) << used(*r.e, 4) << used(*r.e, 5) << used(*r.e, 6) << used(*r.e, 7));
+        REQUIRE(ok);
+    }
+}
+
+TEST_CASE("BeatEngine: a sequence's picture is where its tracks play", "[beatflow]") {
+    Rig r;                                                 // two bars: a part is an eighth
+    r.step(kDrums, 0, 3, 100);
+    r.step(kDrums, 24, 3, 100);
+    r.step(kBass, 4 * 96, 36, 100, 96);
+    BeatEngine::SeqInfo i;
+    r.e->readSeqInfo(0, i);
+    CHECK((i.pic[kDrums] == 1 && i.pic[kBass] == 1u << 8 && !i.pic[kSample] && !i.pic[kPitch]));
 }
 
 TEST_CASE("BeatEngine: a held bass note keeps its length and plays it back", "[beatflow]") {

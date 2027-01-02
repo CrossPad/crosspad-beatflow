@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <new>
+#include <utility>
 
 #if defined(ESP_PLATFORM)
   #include <freertos/FreeRTOS.h>
@@ -275,20 +276,22 @@ void BeatEngine::loopEnd() {
     cur_ = next;
 }
 
+void BeatEngine::dropOldest() {
+    const uint16_t drop = undoCount_ > 1 ? undo_[1].first : passFirst_;
+    std::memmove(&pool_[0], &pool_[drop], (poolUsed_ - drop) * sizeof(Event));
+    poolUsed_ -= drop;
+    passFirst_ -= drop;
+    std::memmove(&undo_[0], &undo_[1], (kUndoMax - 1) * sizeof(UndoEntry));
+    --undoCount_;
+    for (uint16_t i = 0; i < undoCount_; ++i) undo_[i].first -= drop;
+}
+
 /// One more step, the oldest one dropped when they are full.
 void BeatEngine::pushUndo(const UndoEntry& u) {
-    uint16_t drop = 0;
-    if (undoCount_ == kUndoMax) {
-        drop = undo_[0].count;
-        std::memmove(&pool_[0], &pool_[drop], (poolUsed_ - drop) * sizeof(Event));
-        poolUsed_ -= drop;
-        std::memmove(&undo_[0], &undo_[1], (kUndoMax - 1) * sizeof(UndoEntry));
-        --undoCount_;
-        for (uint16_t i = 0; i < undoCount_; ++i) undo_[i].first -= drop;
-        passFirst_ -= drop;
-    }
+    const uint16_t was = poolUsed_;
+    if (undoCount_ == kUndoMax) dropOldest();
     undo_[undoCount_] = u;
-    undo_[undoCount_++].first -= drop;
+    undo_[undoCount_++].first -= was - poolUsed_;
 }
 
 /// @p seq (or its @p track) got another length or other notes: its DOUBLEs and
@@ -297,10 +300,147 @@ void BeatEngine::forget(uint8_t seq, uint8_t track) {
     uint16_t kept = 0;
     for (uint16_t i = 0; i < undoCount_; ++i) {
         const UndoEntry& u = undo_[i];
-        const bool gone = u.seq == seq && ((u.bars && track == 0xFF) || (u.removed && (track == 0xFF || track == u.track)));
+        const bool gone = u.what == Of::Events && u.seq == seq && ((u.bars && track == 0xFF) || (u.removed && (track == 0xFF || track == u.track)));
         if (!gone) undo_[kept++] = u;
     }
     undoCount_ = kept;
+}
+
+// ── sequences made and deleted, the chain edited ──────────────────────────
+
+void BeatEngine::made(uint8_t seq) {
+    uint16_t kept = 0;                   // what was in the place before cannot come back
+    for (uint16_t i = 0; i < undoCount_; ++i)
+        if (undo_[i].what == Of::Chain || undo_[i].seq != seq) undo_[kept++] = undo_[i];
+    undoCount_ = kept;
+    if (rec_ >= 0) endPass();
+    pushUndo(UndoEntry{seq, 0, poolUsed_, 0, 0, false, Of::Made});
+    passFirst_ = poolUsed_;
+}
+
+void BeatEngine::pushChain(Of what, uint8_t seq) {
+    constexpr uint16_t n = (sizeof(ChainWas) + sizeof(Event) - 1) / sizeof(Event);
+    if (rec_ >= 0) endPass();            // what was played before it is a step of its own
+    passFirst_ = poolUsed_;
+    while (poolUsed_ + n > kUndoPool && undoCount_) dropOldest();
+    if (!undoCount_) poolUsed_ = passFirst_ = 0;
+    ChainWas w{};
+    std::memcpy(w.step, beat_.chain, sizeof w.step);
+    w.len = beat_.chainLen;
+    w.on = chainOn_;
+    w.current = cur_;
+    std::memcpy(static_cast<void*>(&pool_[poolUsed_]), &w, sizeof w);
+    poolUsed_ += n;
+    pushUndo(UndoEntry{seq, 0, (uint16_t)(poolUsed_ - n), n, 0, false, what});
+    passFirst_ = poolUsed_;
+}
+
+/* The song goes on from the block of what plays, or comes in where this one ends. */
+void BeatEngine::findBlock() {
+    const int len = beat_.chainLen;
+    int at = 0;
+    while (at < len && beat_.chain[at].seq != cur_) ++at;
+    chainPos_ = (uint8_t)(at < len ? at : std::max(0, len - 1));
+    chainLeft_ = at < len ? std::max<uint8_t>(1, beat_.chain[at].repeats) : 0;
+}
+
+void BeatEngine::undoChain(const UndoEntry& u) {
+    ChainWas w;
+    std::memcpy(&w, &pool_[u.first], sizeof w);
+    beginWrite();
+    std::memcpy(beat_.chain, w.step, sizeof w.step);
+    beat_.chainLen = w.len;
+    if (u.what == Of::Deleted) beat_.seqs[u.seq].used = true;   // its notes have been there all along
+    endWrite();
+    chainOn_ = (chainOn_ || w.on) && w.len;
+    if (u.what == Of::Deleted && !playing_ && w.current == u.seq) cur_ = u.seq;
+    if (chainLeft_ && chainPos_ < w.len && w.step[chainPos_].seq == cur_) {
+        chainLeft_ = std::min(chainLeft_, w.step[chainPos_].repeats);
+    } else {
+        findBlock();
+    }
+    cutChain();
+}
+
+int BeatEngine::firstUsed() const {
+    for (int s = 0; s < kSeqs; ++s)
+        if (beat_.seqs[s].used) return s;
+    return -1;
+}
+
+void BeatEngine::jumpTo(uint8_t seq) {
+    releaseHeld(0xFF, 0);
+    beginWrite(); clearFlags(beat_.seqs[cur_], kOwnFlags); clearFlags(beat_.seqs[seq], kOwnFlags); endWrite();
+    cur_ = seq;
+    pos_ = 0;
+}
+
+/* The blocks either side of a gap become one when they are of one sequence. */
+void BeatEngine::cutChain(uint8_t at) {
+    ChainStep* c = beat_.chain;
+    const uint8_t len = beat_.chainLen, was = chainPos_;
+    uint8_t n = 0;
+    int next = -1;                       // where the step that played is, or the one after it when it went
+    bool gap = false, lost = false;
+    beginWrite();
+    for (uint8_t i = 0; i < len; ++i) {
+        const ChainStep s = c[i];
+        if (at == 0xFF ? !beat_.seqs[s.seq].used : i == at) {
+            gap = true;
+            lost |= i == was;
+            continue;
+        }
+        const bool here = next < 0 && i >= was;
+        if (gap && n && c[n - 1].seq == s.seq && c[n - 1].repeats + s.repeats <= 16) {
+            c[n - 1].repeats = (uint8_t)(c[n - 1].repeats + s.repeats);
+            if (next == n - 1 && !lost && chainLeft_) chainLeft_ = (uint8_t)(chainLeft_ + s.repeats);
+            if (here) next = n - 1;
+        } else {
+            if (here) next = n;
+            c[n++] = s;
+        }
+        gap = false;
+    }
+    beat_.chainLen = n;
+    endWrite();
+    if (!n) {
+        chainOn_ = false;
+        chainPos_ = chainLeft_ = 0;
+    } else if (lost) {                   // the one after it comes in at the loop's end
+        chainPos_ = (uint8_t)((std::max(next, 0) + n - 1) % n);
+        chainLeft_ = 0;
+    } else {
+        chainPos_ = (uint8_t)std::max(next, 0);
+    }
+}
+
+/* Its notes stay in their place, only no longer used, until another takes it:
+ * so UNDO costs nothing. Who copies the beat gets it without them (readBeat()). */
+void BeatEngine::deleteSeq(uint8_t seq, bool undoable) {
+    int used = 0;
+    for (const Seq& q : beat_.seqs) used += q.used;
+    if (seq >= kSeqs || !beat_.seqs[seq].used || used < 2) return;
+    if (undoable) pushChain(Of::Deleted, seq);
+    thaw(seq, 0xFF);
+    beginWrite();
+    beat_.seqs[seq].used = false;
+    endWrite();
+    cutChain();
+    if (queued_ == (int8_t)seq) queued_ = -1;
+    if (cur_ != seq) return;
+    if (rec_ >= 0) {                     // not on into the one that comes in
+        rec_ = -1;
+        lead_ = 0;
+        fxDown_ = 0;
+    }
+    if (chainOn_) {
+        chainPos_ = (uint8_t)((chainPos_ + 1) % beat_.chainLen);
+        chainLeft_ = std::max<uint8_t>(1, beat_.chain[chainPos_].repeats);
+        jumpTo(beat_.chain[chainPos_].seq);
+    } else {
+        jumpTo((uint8_t)(queued_ >= 0 ? queued_ : firstUsed()));
+    }
+    queued_ = -1;
 }
 
 void BeatEngine::record(uint8_t track, const Event& e) {
@@ -502,6 +642,7 @@ void BeatEngine::runCmd(const Cmd& c) {
     case CmdType::SetBpm: case CmdType::SetSwing: case CmdType::SetQuant: case CmdType::NewSeq: case CmdType::CopySeq:
     case CmdType::SetBars: case CmdType::Rename: case CmdType::Undo: case CmdType::ClearPad: case CmdType::ClearTrack:
     case CmdType::ChainAdd: case CmdType::ChainClear: case CmdType::Load: case CmdType::Double: case CmdType::SetStep:
+    case CmdType::DeleteSeq: case CmdType::ChainRepeats: case CmdType::ChainMove:
         ++edits_;
         break;
     default: break;
@@ -544,6 +685,7 @@ void BeatEngine::runCmd(const Cmd& c) {
             beginWrite(); clearFlags(beat_.seqs[cur_], kOwnFlags); endWrite();
             pos_ = 0;
             playing_ = true;
+            findBlock();
             lead_ = tickToSample(kPpq) * 4u * countBars_;
         }
         break;
@@ -580,13 +722,15 @@ void BeatEngine::runCmd(const Cmd& c) {
             beat_.seqs[s].used = true;
             clearFlags(beat_.seqs[s]);
             endWrite();
+            made(s);
             if (playing_) queued_ = (int8_t)s;
             else cur_ = s;
             break;
         }
         break;
-    case CmdType::CopySeq:
+    case CmdType::CopySeq: {
         if (c.a >= kSeqs || c.b >= kSeqs || c.a == c.b) break;
+        const bool free = !beat_.seqs[c.b].used;
         thaw(c.b, 0xFF);
         beginWrite();
         beat_.seqs[c.b] = beat_.seqs[c.a];
@@ -594,7 +738,10 @@ void BeatEngine::runCmd(const Cmd& c) {
         forget(c.b);
         clearFlags(beat_.seqs[c.b]);
         endWrite();
+        if (free) made(c.b);
         break;
+    }
+    case CmdType::DeleteSeq: deleteSeq(c.a); break;
     case CmdType::SetBars:
         if (c.a >= kSeqs || !Seq::validBars(c.b)) break;
         if (beat_.seqs[c.a].bars != c.b) { thaw(c.a, 0xFF); forget(c.a); }
@@ -632,7 +779,13 @@ void BeatEngine::runCmd(const Cmd& c) {
             seq = cur_; track = (uint8_t)rec_; first = passFirst_; count = (uint16_t)(poolUsed_ - passFirst_);
             passHits_ = false;
         } else if (undoCount_) {
-            const UndoEntry& u = undo_[--undoCount_];
+            const UndoEntry u = undo_[--undoCount_];
+            if (u.what != Of::Events) {
+                if (u.what == Of::Made) deleteSeq(u.seq, false);
+                else undoChain(u);
+                poolUsed_ = passFirst_ = u.first;
+                break;
+            }
             seq = u.seq; track = u.track; first = u.first; count = u.count; removed = u.removed;
             if (passFirst_ > first) passFirst_ = first;
             if (u.bars) {                // a DOUBLE: the second half goes again
@@ -717,11 +870,12 @@ void BeatEngine::runCmd(const Cmd& c) {
         } else if (chainOn_) {
             /* From the next loop's end: the chain's first step comes in there. */
             chainPos_ = (uint8_t)(beat_.chainLen - 1);
-            chainLeft_ = 1;
+            chainLeft_ = 0;
         }
         break;
     case CmdType::ChainAdd:
-        if (c.a >= kSeqs) break;
+        if (c.a >= kSeqs || (beat_.chainLen >= kChainMax && beat_.chain[kChainMax - 1].seq != c.a)) break;
+        pushChain(Of::Chain, 0xFF);
         beginWrite();
         if (beat_.chainLen && beat_.chain[beat_.chainLen - 1].seq == c.a) {
             uint8_t& r = beat_.chain[beat_.chainLen - 1].repeats;
@@ -731,11 +885,35 @@ void BeatEngine::runCmd(const Cmd& c) {
         }
         endWrite();
         break;
+    case CmdType::ChainRepeats: {
+        if (c.a >= beat_.chainLen) break;
+        pushChain(Of::Chain, 0xFF);
+        if (!c.b) { cutChain(c.a); break; }
+        uint8_t& r = beat_.chain[c.a].repeats;
+        const int now = std::min<int>(c.b, 16);
+        if (c.a == chainPos_ && chainLeft_) chainLeft_ = (uint8_t)std::max(1, now - (r - chainLeft_));
+        beginWrite();
+        r = (uint8_t)now;
+        endWrite();
+        break;
+    }
+    case CmdType::ChainMove:
+        if (c.a >= beat_.chainLen || c.b >= beat_.chainLen || c.a == c.b) break;
+        pushChain(Of::Chain, 0xFF);
+        beginWrite();
+        std::swap(beat_.chain[c.a], beat_.chain[c.b]);
+        endWrite();
+        if (chainLeft_ && chainPos_ == c.a) chainPos_ = c.b;
+        else if (chainLeft_ && chainPos_ == c.b) chainPos_ = c.a;
+        break;
     case CmdType::ChainClear:
+        if (!beat_.chainLen) break;
+        pushChain(Of::Chain, 0xFF);
         beginWrite();
         beat_.chainLen = 0;
         endWrite();
         chainOn_ = false;
+        chainPos_ = chainLeft_ = 0;
         break;
     case CmdType::SetStep: setStep(c.a, c.ev); break;
     case CmdType::Repeat:
@@ -777,10 +955,12 @@ void BeatEngine::runCmd(const Cmd& c) {
         }
         ++loads_;
         for (auto& seq : beat_.seqs) clearFlags(seq);
+        if (firstUsed() < 0) beat_.seqs[0].used = true;
         endWrite();
         setSampleRate(sr_);
-        cur_ = 0;
+        cur_ = (uint8_t)firstUsed();     // A may have been deleted
         queued_ = -1;
+        cutChain();
         chainOn_ = false;
         pos_ = 0;
         undoCount_ = 0;
@@ -820,6 +1000,7 @@ void BeatEngine::publish() {
     pub_.current = cur_;
     pub_.queued = queued_;
     pub_.chainPos = chainPos_;
+    pub_.chainLeft = chainLeft_;
     pub_.chainOn = chainOn_;
     pub_.bpm = beat_.bpm;
     pub_.swing = beat_.swing;
@@ -862,7 +1043,14 @@ bool BeatEngine::readSeqInfo(int s, SeqInfo& out) const {
         out.bars = beat_.seqs[s].bars;
         out.used = beat_.seqs[s].used;
         out.events = 0;
-        for (const auto& t : beat_.seqs[s].tracks) out.events = (uint16_t)(out.events + t.count);
+        std::memset(out.pic, 0, sizeof out.pic);
+        const uint32_t part = beat_.seqs[s].lengthTicks() / 16;
+        for (int t = 0; t < kTracks && out.used; ++t) {
+            const EventList& l = beat_.seqs[s].tracks[t];
+            out.events = (uint16_t)(out.events + l.count);
+            for (uint16_t i = 0; i < std::min<uint16_t>(l.count, kMaxEvents) && part; ++i)
+                if (l.ev[i].tick / part < 16) out.pic[t] |= (uint16_t)(1u << l.ev[i].tick / part);
+        }
     });
     out.name[sizeof out.name - 1] = 0;
     return true;
@@ -879,7 +1067,12 @@ uint8_t BeatEngine::readChain(ChainStep* out) const {
 
 void BeatEngine::readBeat(BeatData& out) const {
     steady(gen_, [&] { out = beat_; });
-    for (auto& seq : out.seqs) clearFlags(seq, kOwnFlags);
+    for (auto& seq : out.seqs) {
+        clearFlags(seq, kOwnFlags);
+        if (seq.used) continue;
+        seq.name[0] = 0;                 // deleted: only UNDO still has it
+        seq.each([](auto& list) { list.clear(); });
+    }
 }
 
 } // namespace beatflow

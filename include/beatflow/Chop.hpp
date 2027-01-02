@@ -43,9 +43,12 @@ void chopEqual(uint32_t frames, uint8_t n, Slices& out);
 void chopAuto(const Peaks& p, Slices& out);
 /// Hand (cut on the pads while it plays) has no cuts of its own: as Equal16.
 void chop(const Peaks& p, ChopMode mode, Slices& out);
-/// A take for a pad: without the silence before and after it, its peak to -1 dB.
+/// A take for a pad: from its attack to its end, without the pad's own knocks and the silence round it, its peak to -1 dB.
 struct Trim { uint32_t start = 0, end = 0; float gain = 1.0f; };
 Trim trimTake(const Peaks& p);
+/// @p t's start right before the attack, out of @p fine: the level from frame @p from on, in hops far shorter than trimTake()'s.
+void snapStart(Trim& t, const Peaks& fine, uint32_t from);
+constexpr uint32_t kSnapFrames = 2048, kSnapHop = 16;   ///< what snapStart() is given
 /// Moves slice @p i's start by @p delta frames, kept between its neighbours
 /// (slice 0 included: the sample's start can move in too).
 void moveCut(Slices& s, int i, int32_t delta);

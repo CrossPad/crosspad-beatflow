@@ -45,8 +45,8 @@ struct MicRoom {
     } one, two;                             ///< the two mics as one, and as two
 };
 
-/// @p in cleaned to a 16-bit WAV of the same length at @p path. @p progress: 0..100.
+/// @p in cleaned to a 16-bit WAV of the same length at @p path. @p progress: 0..100, false to give up.
 bool cleanMicTake(const WavFile& in, const char* path, crosspad::IFft& fft, const MicMemory& mem, MicRoom& room, MicCleaned& out,
-                  const std::function<void(int)>& progress = {});
+                  const std::function<bool(int)>& progress = {});
 
 } // namespace beatflow

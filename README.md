@@ -15,7 +15,7 @@ firmware kit.
   flanger, phaser, tremolo, pitch) on all of it or on single slices.
 - **808 and PITCH:** Pitch Play's instruments, any WAV, or a sound recorded on
   the spot, in one key and scale.
-- **SEQ:** eight sequences of 1 to 8 bars and a chain. Overdub, undo,
+- **SEQ:** eight sequences of 1 to 8 bars and a song of them, laid out in blocks. Overdub, undo,
   quantize, swing, steps on the pads or with the encoder, note repeat, a count-in. Each
   sequence has its own FX, EDIT, pad mix and EQ.
 - **MIX:** faders, a 3-band EQ a track, a pad mixer, a MASTER and sixteen
@@ -23,7 +23,7 @@ firmware kit.
 - **REC:** line, mics or USB; takes from the mics are cleaned.
 
 A beat saves itself to `/sdcard/BEATS` once the transport stops, and exports to
-WAV; MENU, Beat name renames it. The power button goes back to the main firmware.
+WAV; NAME in the list of beats renames it. The power button goes back to the main firmware.
 
 How it works inside:
 [docs/subsystems/beatflow.md](https://github.com/CrossPad/platform-idf/blob/main/docs/subsystems/beatflow.md)

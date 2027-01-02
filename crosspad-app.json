@@ -1,7 +1,7 @@
 {
   "name": "Beat Flow",
   "id": "beatflow",
-  "version": "0.14.0",
+  "version": "0.17.0",
   "description": "Beat Flow: a beat in a few minutes on one loop, from what the studio's apps make -- a kit's drums, a take from the Recorder or a Slicer kit on the pads, an 808 and a Pitch Play instrument in one scale; eight sequences and a chain, overdub with undo, played by CrossPad Studio's engines, saved to BEATS by itself; the one app of the beatflow firmware kit",
   "category": "music",
   "icon": "beatflow.png",
@@ -17,7 +17,11 @@
     "crosspad-gui": ">=2.26.0,<3.0.0"
   },
   "changelog": [
-    "0.14.0: a beat can be renamed: MENU, Beat name, or the first row of the list of beats. Its folder on the card is renamed with it, with its exports and samples; a name another beat has is refused",
+    "0.17.0: a take starts at its attack. The knocks of the pad held for it, the silence before the sound and the room after it are cut, and its level is set by the sound alone. It is under the pad as soon as it is let go: what comes from the mics is cleaned behind it and takes its place",
+    "0.16.1: recording onto pads starts with the pad: now and then a take was stopped the moment it began and ended as \"cannot open the file\", and its first half second was lost while the card looked for a free name. A pad held while the take before it is being written records right after it",
+    "0.16.0: SEQ redrawn round the song. It stands on top as blocks as wide as they last, with the playhead; touch one to repeat, move or remove it. A tile shows what its four tracks play and, on the one that comes next, in how many bars. DELETE, then a tile or pad 1-8, takes a sequence and its blocks out; UNDO brings them back, and takes back NEW and every change of the song. BARS is on pad 14. A sequence chosen while the song plays turns the song off and comes next",
+    "0.15.0: the list of beats says the tempo of each, and NAME under it renames the one chosen without opening it",
+    "0.14.0: a beat can be renamed: the first row of the list of beats. Its folder on the card is renamed with it, with its exports and samples; a name another beat has is refused",
     "0.13.1: an export with DUB in it rings for 8 s instead of being cut after 4, and every export fades out at its end",
     "0.13.0: the effects are recorded into the sequence: MIX / EFFECTS, REC, hold the pads. They play with the loop from the next pass on, on the grid when Q is set, each with the AMOUNT it had, also in the export; a dot marks those the sequence has. UNDO takes the last pass back, CLEAR all of them",
     "0.12.5: APPLY pressed in SLICER's FX right after a knob, while the card is busy, left the slice playing its two-second trial in place of all of it",

@@ -64,6 +64,9 @@ enum class CmdType : uint8_t {
     SetStep,   ///< a: the track, ev: its step in the current sequence -- on, or its vel and len; vel 0: off
     Repeat,    ///< a: ticks between the hits of a held pad, 0: off
     Freeze,   ///< a: the track; ptr: a FrozenAudio (nullptr: thaw)
+    DeleteSeq,   ///< a: the sequence, out of the beat and out of the chain; the last one stays. One UNDO step
+    ChainRepeats,   ///< a: the chain's step, b: its repeats, 0: the step goes
+    ChainMove,      ///< a: the chain's step, b: the one it changes places with
 };
 
 struct Cmd {
@@ -113,6 +116,7 @@ public:
         uint8_t current  = 0;       ///< the sequence playing (or edited, stopped)
         int8_t  queued   = -1;
         uint8_t chainPos = 0;
+        uint8_t chainLeft = 0;      ///< times the chain's step plays still, this one too; 0: the chain comes in at the loop's end
         bool    chainOn  = false;
         float   bpm      = 90.0f;
         uint8_t swing    = 0;
@@ -139,6 +143,7 @@ public:
         uint8_t bars = 2;
         bool    used = false;
         uint16_t events = 0;   ///< on all its tracks
+        uint16_t pic[kTracks] = {};   ///< where each track plays: its length in sixteen parts, a bit each
     };
     bool readSeqInfo(int s, SeqInfo& out) const;
     /// The chain; @p out holds kChainMax steps. Its length.
@@ -163,8 +168,12 @@ public:
 
 private:
     /// A pass recorded or a step set; with @c removed a step taken out; with
-    /// @c bars a sequence doubled from that many (no events in the pool).
-    struct UndoEntry { uint8_t seq, track; uint16_t first, count; uint8_t bars = 0; bool removed = false; };
+    /// @c bars a sequence doubled from that many (no events in the pool). With
+    /// @c what the chain as it was before is in the pool, for an edit of it
+    /// or for sequence @c seq deleted; or @c seq was made (nothing in the pool).
+    enum class Of : uint8_t { Events, Chain, Deleted, Made };
+    struct UndoEntry { uint8_t seq, track; uint16_t first, count; uint8_t bars = 0; bool removed = false; Of what = Of::Events; };
+    struct ChainWas { ChainStep step[kChainMax]; uint8_t len, on, current; };
     static constexpr int kHitRing = 64, kCmdRing = 32, kUndoMax = 32, kUndoPool = 4096;
 
     /// Cold: once a press, not once a block -- small rather than fast, as the image is PSRAM.
@@ -177,6 +186,19 @@ private:
     void endPass();
     void pushUndo(const UndoEntry& u);
     void forget(uint8_t seq, uint8_t track = 0xFF);
+    /// The oldest step of UNDO goes, its events with it.
+    void dropOldest();
+    /// @p seq was free and holds another one from now on: UNDO takes that away.
+    [[gnu::cold]] void made(uint8_t seq);
+    [[gnu::cold]] void pushChain(Of what, uint8_t seq);
+    [[gnu::cold]] void undoChain(const UndoEntry& u);
+    [[gnu::cold]] void findBlock();
+    [[gnu::cold]] void deleteSeq(uint8_t seq, bool undoable = true);
+    /// The chain without step @p at, or (0xFF) without those of sequences not used.
+    [[gnu::cold]] void cutChain(uint8_t at = 0xFF);
+    /// Another sequence plays at once, from its start.
+    void jumpTo(uint8_t seq);
+    int firstUsed() const;
     /// The effects held while they are recorded end at @p end, a tick of the sequence.
     [[gnu::cold]] void closeFx(uint32_t end);
     [[gnu::cold]] void recordFx(uint8_t fx, uint32_t end);

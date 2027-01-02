@@ -266,6 +266,15 @@ std::string beatFile(const std::string& path) {
     return fs.stat(path.c_str(), nullptr) == crosspad::FsStat::Missing && fs.exists((path + ".bak").c_str()) ? path + ".bak" : path;
 }
 
+/// The tempo of the beat in @p folder, out of the first lines of its beat.json; 0: not there.
+float bpmOf(const std::string& folder) {
+    char head[513];
+    const uint32_t n = readFileAt(beatFile(folder + "/beat.json").c_str(), 0, head, sizeof head - 1);
+    head[n] = 0;
+    const char* at = std::strstr(head, "\"bpm\":");
+    return at ? std::strtof(at + 6, nullptr) : 0;
+}
+
 std::string padFile(const std::string& folder, int pad) {
     char n[24];
     std::snprintf(n, sizeof n, "/pad_%02d.wav", pad + 1);
@@ -647,10 +656,11 @@ void Worker::openBeat(const std::string& folder) {
     post(kJobOpen);
 }
 
-void Worker::renameBeat(const std::string& folder, const std::string& name) {
+void Worker::renameBeat(const std::string& folder, const std::string& name, bool open) {
     xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
     reqFolder_ = folder;
     reqName_ = name;
+    reqNameOpen_ = open;
     xSemaphoreGive((SemaphoreHandle_t)lock_);
     post(kJobRename);
 }
@@ -756,7 +766,7 @@ void Worker::run() {
             const uint32_t jobs = pending_;
             pending_ = 0;
 #if !defined(ESP_PLATFORM)
-            hostWorking_ = jobs != 0;
+            hostWorking_ = jobs != 0 || !toClean_.empty();
 #endif
             const int kit = reqKit_, bass = reqBass_, pitch = reqPitch_, slice = reqSlice_;
             const int32_t cut = reqCutFrames_;
@@ -779,25 +789,34 @@ void Worker::run() {
             const std::string sample = reqSample_, folder = reqFolder_, name = reqName_, browse = reqBrowse_;
             BeatMeta meta;
             if (jobs & (kJobSave | kJobExport | kJobFreeze)) meta = std::move(reqMeta_);
-            const bool quiet = reqQuiet_;
+            const bool quiet = reqQuiet_, nameOpen = reqNameOpen_;
             const uint8_t seq = reqSeq_;
             const uint8_t fTrack = reqFreezeTrack_, fSeq = reqFreezeSeq_;
             xSemaphoreGive((SemaphoreHandle_t)lock_);
-            if (!jobs) break;
+            if (!jobs) {
+                if (toClean_.empty()) break;
+                const PadJob next = toClean_.front();
+                if (doCleanPad(next)) toClean_.erase(toClean_.begin());    // else after what was asked meanwhile
+                continue;
+            }
             for (const Copy& c : copies) doCopy(c);
             /* A beat opened brings its own sounds: what was asked before it is
              * moot, but for saving the one it takes the place of. */
-            if (jobs & (kJobOpen | kJobRename)) {
+            if ((jobs & kJobOpen) || ((jobs & kJobRename) && nameOpen)) {
                 if (jobs & kJobSave) doSave(meta, quiet);
                 if (jobs & kJobOpen) doOpen(folder);
-                else doRename(folder, name);
+                else doRename(folder, name, true);
                 if (jobs & kJobBrowse) doBrowse(browse);
                 continue;
             }
             if (jobs & kJobBrowse) doBrowse(browse);     // first: somebody waits for it with a list open
+            if (jobs & kJobRename) doRename(folder, name, false);
             if (jobs & kJobScan) doScan();
             if (jobs & kJobKit) doLoadKit(kit);
-            for (const PadJob& p : pads) doLoadPad(p, baseName(p.path));
+            /* A take is under its pad as it was recorded at once; one from the
+             * mics is cleaned once nothing else waits. */
+            for (const PadJob& p : pads)
+                if (doLoadPad(p, baseName(p.path)) && p.mic) toClean_.push_back(p);
             for (uint8_t s = 0; s < kSeqs; ++s)
                 for (uint8_t p = 0; asked[s] && p < kPads; ++p) {
                     if (!(asked[s]->edited & (1u << p)) || asked[s]->editRev[p] != view_.padRev[p]) continue;
@@ -1078,7 +1097,7 @@ void Worker::doScan() {
         if (!isDir || name[0] == '.' || !std::strcmp(name, "SAMPLES")) return true;
         const std::string folder = beatsDir + "/" + name;
         /* One the card fails on is listed too: its name is taken. */
-        if (fs.stat(beatFile(folder + "/beat.json").c_str(), nullptr) != crosspad::FsStat::Missing) beats.push_back(ListEntry{folder, name});
+        if (fs.stat(beatFile(folder + "/beat.json").c_str(), nullptr) != crosspad::FsStat::Missing) beats.push_back(ListEntry{folder, name, false, bpmOf(folder)});
         return beats.size() < 200;
     });
     std::sort(beats.begin(), beats.end(), byName);
@@ -1170,9 +1189,9 @@ void Worker::doEmptyPad(uint8_t p) {
 
 /* A take from the mics, cleaned to a file beside it (REC_001_CLEAN.wav): what
  * was recorded stays on the card as it was. Its path back when that fails. */
-std::string Worker::cleanMic(const std::string& path) {
+std::string Worker::cleanMic(const std::string& path, bool quiet) {
     micNote_ = "";
-    setBusy("cleaning the mic");
+    if (!quiet) setBusy("cleaning the mic");
     std::unique_ptr<WavFile> f(new (std::nothrow) WavFile());
     if (!f || !openWav(path, *f)) return path;       // who loads it says why
     const std::string clean = path.substr(0, path.size() - 4) + "_CLEAN.wav";
@@ -1189,12 +1208,14 @@ std::string Worker::cleanMic(const std::string& path) {
     }
     const bool ok = cleanMicTake(*f, (clean + ".part").c_str(), fft(), {workAlloc, psramFree}, *room_, how, [&](int percent) {
         vTaskDelay(1);
-        if (percent < said + 10) return;
+        if (quiet) return !asked();          // nobody waits for it: it gives way
+        if (percent < said + 10) return true;
         said = percent;
         xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
         view_.progress = (uint8_t)percent;
         touch();
         xSemaphoreGive((SemaphoreHandle_t)lock_);
+        return true;
     });
     std::printf("[BeatFlow] mic: %s, noise %.0f dBFS%s, %s, level %+.0f dB\n", ok ? "cleaned" : "not cleaned", (double)how.noiseDb,
                 how.remembered ? " taken down as remembered" : how.denoised ? " taken down" : " left", how.mono ? "mono" : "stereo", (double)(20.0f * std::log10(how.gain)));
@@ -1204,6 +1225,26 @@ std::string Worker::cleanMic(const std::string& path) {
     return path;
 }
 
+/// The take @p job put on its pad, cleaned, in place of what was recorded: from the pad's next hit, its edits kept.
+/// False when something else was asked for first: it is to be done again.
+bool Worker::doCleanPad(const PadJob& job) {
+    const auto there = [&] { return own_[job.pad] && own_[job.pad]->file.path == job.path; };
+    if (!there()) return true;               // another sound has come since
+    const std::string clean = cleanMic(job.path, true);
+    if (clean == job.path && asked()) return false;
+    if (clean != job.path) doLoadPad(PadJob{job.pad, clean, true, false, true}, baseName(job.path), true);
+    if (*micNote_) done("pad " + std::to_string(job.pad + 1) + micNote_);
+    return true;
+}
+
+/// Whether something waits to be done.
+bool Worker::asked() {
+    xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
+    const bool is = pending_ != 0;
+    xSemaphoreGive((SemaphoreHandle_t)lock_);
+    return is;
+}
+
 /// A sound of the pad's own; the rest of the kit plays on.
 bool Worker::doLoadPad(const PadJob& job, const std::string& name, bool keepEdit) {
     const uint8_t p = job.pad;
@@ -1211,8 +1252,8 @@ bool Worker::doLoadPad(const PadJob& job, const std::string& name, bool keepEdit
         doEmptyPad(p);
         return true;
     }
-    const std::string path = job.mic ? cleanMic(job.path) : job.path;
-    setBusy("loading the pad");
+    const std::string& path = job.path;
+    if (!job.quiet) setBusy("loading the pad");
     std::unique_ptr<OwnPad> c(new OwnPad());
     src_.forget(path);          // the file may be a new one under an old name
     std::string why;
@@ -1224,7 +1265,10 @@ bool Worker::doLoadPad(const PadJob& job, const std::string& name, bool keepEdit
     t.end = c->file.frames;
     if (job.take) {
         Peaks peaks;
-        if (readPeaks(c->file, peaks, 64)) t = trimTake(peaks);
+        if (readPeaks(c->file, peaks, 64)) {
+            t = trimTake(peaks);
+            if (readPeaks(c->file, peaks, kSnapHop, t.start, t.start + kSnapFrames)) snapStart(t, peaks, t.start);
+        }
     }
     c->start = t.start;
     c->end = t.end;
@@ -1248,7 +1292,7 @@ bool Worker::doLoadPad(const PadJob& job, const std::string& name, bool keepEdit
     view_.padName[p] = name;
     ++view_.padsRev;
     xSemaphoreGive((SemaphoreHandle_t)lock_);
-    done("pad " + std::to_string(p + 1) + ": " + name + (job.mic ? micNote_ : ""));
+    done(job.quiet ? "" : "pad " + std::to_string(p + 1) + ": " + name);
     return true;
 }
 
@@ -1471,7 +1515,8 @@ std::string Worker::noteTake(const std::string& take, bool mic) {
     std::unique_ptr<WavFile> f(new (std::nothrow) WavFile());
     Peaks peaks;
     if (!f || !openWav(path, *f) || !readPeaks(*f, peaks, 64)) return path;
-    const Trim t = trimTake(peaks);
+    Trim t = trimTake(peaks);
+    if (readPeaks(*f, peaks, kSnapHop, t.start, t.start + kSnapFrames)) snapStart(t, peaks, t.start);
     return copyWav(*f, t.start, t.end, 1.0f, f->rate, (to + ".part").c_str()) && swapIn(to) ? to : path;
 }
 
@@ -2171,18 +2216,31 @@ void Worker::doClearSample() {
 // ── beats ────────────────────────────────────────────────────────────────
 
 /// @p folder into the list of beats by itself: a scan reads every kit on the card.
-void Worker::listBeat(const std::string& folder) {
+void Worker::listBeat(const std::string& folder, float bpm) {
     const std::string name = folder.substr(folder.rfind('/') + 1);
     xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
     const auto at = std::lower_bound(view_.beats.begin(), view_.beats.end(), name,
                                      [](const ListEntry& e, const std::string& n) { return e.name < n; });
-    if (at == view_.beats.end() || at->name != name) {
+    const bool there = at != view_.beats.end() && at->name == name;
+    if (!there || at->bpm != bpm) {
         SharedList::List more(view_.beats.begin(), at);
-        more.push_back(ListEntry{folder, name});
-        more.insert(more.end(), at, view_.beats.end());
+        more.push_back(ListEntry{folder, name, false, bpm});
+        more.insert(more.end(), there ? at + 1 : at, view_.beats.end());
         view_.beats.set(std::move(more));
         ++view_.listsRev;
+        touch();
     }
+    xSemaphoreGive((SemaphoreHandle_t)lock_);
+}
+
+void Worker::unlistBeat(const std::string& folder) {
+    xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
+    SharedList::List left;
+    for (const ListEntry& e : view_.beats)
+        if (e.path != folder) left.push_back(e);
+    view_.beats.set(std::move(left));
+    ++view_.listsRev;
+    touch();
     xSemaphoreGive((SemaphoreHandle_t)lock_);
 }
 
@@ -2250,7 +2308,7 @@ void Worker::doSave(const BeatMeta& in, bool quiet) {
         return;
     }
     if (there == crosspad::FsStat::Found) {
-        listBeat(folder);
+        listBeat(folder, bpmOf(folder));
         done(beatFolderName(meta.name) + " is on the card: taking the next name");
         over(false);
         return;
@@ -2276,6 +2334,7 @@ void Worker::doSave(const BeatMeta& in, bool quiet) {
         staged.push_back(name);
     });
     if (ok && (meta.ownPads || meta.hasSample)) forgetFiles(folder);
+    uint16_t emptied = 0;
     for (int p = 0; ok && p < kPads; ++p) {
         if (!(meta.ownPads & (1u << p))) continue;
         const std::string path = padFile(folder, p);
@@ -2283,6 +2342,7 @@ void Worker::doSave(const BeatMeta& in, bool quiet) {
         if (!own_[p]) {          // emptied: no file says so
             fs.remove(path.c_str());
             padFrom_[p] = path;
+            emptied |= (uint16_t)(1u << p);
             continue;
         }
         const OwnPad& s = *own_[p];
@@ -2312,6 +2372,9 @@ void Worker::doSave(const BeatMeta& in, bool quiet) {
         });
         for (const std::string& path : old)
             if (ok && !kept) fs.remove(path.c_str());
+        // Once the beat says so: what was on a pad emptied does not come back out of the copy kept of it.
+        for (int p = 0; ok && p < kPads; ++p)
+            if (emptied & (1u << p)) fs.remove((padFile(folder, p) + ".bak").c_str());
         src_.forget(folder);
     }
     if (ok) {
@@ -2327,16 +2390,29 @@ void Worker::doSave(const BeatMeta& in, bool quiet) {
         xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
         view_.folder = folder;
         xSemaphoreGive((SemaphoreHandle_t)lock_);
-        listBeat(folder);
+        listBeat(folder, beat->bpm);
     }
     if (!ok) done("could not save, check the card");
     else if (!quiet) done("saved " + beatFolderName(meta.name));
     over(ok);
 }
 
+/// A sound of what is on screen comes out of @p folder.
+bool Worker::plays(const std::string& folder) {
+    const std::string in = folder + "/";
+    auto from = [&](const std::string& path) { return path.compare(0, in.size(), in) == 0; };
+    for (const auto& o : own_)
+        if (o && from(o->file.path)) return true;
+    return (sampleFile_ && from(sampleFile_->path)) || from(keptWav_) || from(notePath_[0]) || from(notePath_[1]);
+}
+
 /* The sounds that play are read by their paths, so the folder's new name is
  * told to all of them by opening the beat from there. */
-void Worker::doRename(const std::string& folder, const std::string& name) {
+void Worker::doRename(const std::string& folder, const std::string& name, bool open) {
+    if (!open && plays(folder)) {
+        done("a sound of it is in use: open it first");
+        return;
+    }
     setBusy("renaming the beat");
     crosspad::IFileSystem& fs = crosspad::getFileSystem();
     const std::string to = beatsRoot() + "/" + beatFolderName(name), json = folder + "/beat.json";
@@ -2359,19 +2435,20 @@ void Worker::doRename(const std::string& folder, const std::string& name) {
         done("not renamed, check the card");
         return;
     }
-    if (!doOpen(to, "renamed: ")) {                  // nothing of the open beat was touched: it plays from where it was
+    if (open && !doOpen(to, "renamed: ")) {          // nothing of the open beat was touched: it plays from where it was
         fs.rename(to.c_str(), folder.c_str());
         return;
     }
-    const std::string was = folder.substr(folder.rfind('/') + 1);
-    xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
-    SharedList::List left;
-    for (const ListEntry& e : view_.beats)
-        if (e.name != was) left.push_back(e);
-    view_.beats.set(std::move(left));
-    ++view_.listsRev;
-    touch();
-    xSemaphoreGive((SemaphoreHandle_t)lock_);
+    unlistBeat(folder);
+    if (open) return;
+    if (folder == view_.folder) {                    // the last one saved, with a new one on screen since
+        xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
+        view_.folder = to;
+        xSemaphoreGive((SemaphoreHandle_t)lock_);
+        writeText(beatsRoot() + "/.last", beatFolderName(name));
+    }
+    listBeat(to, bpmOf(to));
+    done("renamed: " + name);
 }
 
 bool Worker::doOpen(const std::string& folder, const char* did) {
@@ -2466,13 +2543,14 @@ bool Worker::doOpen(const std::string& folder, const char* did) {
     const size_t slash = folder.rfind('/');
     const std::string root = beatsRoot();
     writeText(root + "/.last", folder.substr(slash + 1));
+    const float bpm = opened->bpm;
     xSemaphoreTake((SemaphoreHandle_t)lock_, portMAX_DELAY);
     view_.opened = std::move(opened);
     view_.openedMeta = std::make_shared<const BeatMeta>(meta);
     view_.folder = folder;
     ++view_.openedRev;
     xSemaphoreGive((SemaphoreHandle_t)lock_);
-    listBeat(folder);
+    listBeat(folder, bpm);
     done(!lost.empty() ? meta.name + lost : did + meta.name + (missing ? " (some sounds are not on the card)" : ""));
     return true;
 }

@@ -103,20 +103,110 @@ void overview(const Peaks& p, uint8_t* cols, int n) {
     }
 }
 
+namespace {
+/// How many of @p p's hops @p ms are, one at least.
+size_t hopsOf(const Peaks& p, float ms) { return std::max<size_t>(1, (size_t)(ms * 0.001f * (float)p.rate / (float)p.hop + 0.5f)); }
+
+/* Where the attack that crosses @p over at hop @p at begins: back while the
+ * level is above @p quiet, @p most hops at most. */
+size_t attackOf(const std::vector<uint16_t>& v, size_t first, size_t at, float quiet, size_t most) {
+    const size_t stop = at - std::min(at - first, most);
+    while (at > stop && v[at - 1] > quiet) --at;
+    return at;
+}
+} // namespace
+
+/* A pad held to record is heard by the mics itself: a knock that dies away at
+ * the start, another as it is let go. Both are left out, and neither counts
+ * as the peak. Between them, the sound begins where the level leaves the
+ * room's, and ends where it is back in it. */
 Trim trimTake(const Peaks& p) {
     Trim t;
     t.end = p.frames;
-    int peak = 0;
-    for (uint16_t l : p.level) peak = std::max<int>(peak, l);
-    if (peak < 200) return t;   // nothing but noise: as it is
-    size_t a = 0, b = p.level.size();
-    while (a < b && p.level[a] < peak / 25) ++a;
-    while (b > a && p.level[b - 1] < peak / 100) --b;
-    const uint32_t lead = p.rate / 330, rest = p.rate / 40, from = (uint32_t)a * p.hop;   // 3 ms, 25 ms
-    t.start = from > lead ? from - lead : 0;
-    t.end = std::min(p.frames, (uint32_t)b * p.hop + rest);
-    t.gain = 29200.0f / (float)peak;
+    const std::vector<uint16_t>& v = p.level;
+    const auto most = [&v](size_t a, size_t b) { return a < b ? (float)*std::max_element(v.begin() + (long)a, v.begin() + (long)b) : 0.0f; };
+    size_t a = 0, b = v.size();
+    if (most(0, b) < 200) return t;   // nothing but noise: as it is
+    const size_t head = hopsOf(p, 20), fall = hopsOf(p, 220), step = hopsOf(p, 12), tail = hopsOf(p, 100);
+    if (b > fall + tail * 2) {
+        // The press: loud at once, far quieter within a moment, and something louder after it.
+        const float knock = most(0, head);
+        size_t low = 0;
+        float least = knock;
+        for (size_t h = head; h + step <= fall; h += step / 2 + 1) {
+            const float l = most(h, h + step);
+            if (l < least * 0.9f) { least = l; low = h; }
+            else if (l > least * 2.0f) break;          // the sound itself comes in
+        }
+        if (low && least * 2.5f < knock && most(low, b - tail) > knock * 1.1f) a = low;
+        // The release: a rise in the last moment, whether it has died away by the end or not.
+        size_t up = b - tail;
+        least = most(up, up + step);
+        for (size_t h = up + 1; h + step <= b; ++h) {
+            const float l = most(h, h + step);
+            if (l <= least) { least = l; up = h; }
+            else if (l > least * 1.8f) { b = up + step; break; }
+        }
+    }
+    const float peak = most(a, b);
+    if (peak <= 0) return t;
+    std::vector<uint16_t> sorted(v.begin() + (long)a, v.begin() + (long)b);
+    std::nth_element(sorted.begin(), sorted.begin() + (long)(sorted.size() / 10), sorted.end());
+    const float room = (float)sorted[sorted.size() / 10];
+    if (peak > room * 4.0f) {
+        const float over = std::max(room * 3.0f, peak / 16.0f);
+        size_t at = a;
+        const size_t click = hopsOf(p, 15), hold = hopsOf(p, 45);
+        for (; at < b; ++at) {
+            if (v[at] < over) continue;
+            /* A click is over at once and nothing next to the rest: the pad
+             * settling soon after the press, lips right before a voice.
+             * Anywhere else it is a soft first hit, and the start. */
+            if (at + hold >= b) break;
+            const float soft = most(at, at + click);
+            size_t next = at + click;
+            while (next < b && v[next] < over) ++next;
+            const bool settles = at <= fall && soft * 6.0f < peak && most(at + click, at + hold) < over * 0.7f;
+            bool lips = soft * 4.0f < peak && next > at + click + 2 && next <= at + hopsOf(p, 90);
+            if (lips) lips = *std::min_element(v.begin() + (long)(at + click), v.begin() + (long)next) < over * 0.6f;
+            if (!settles && !lips) break;
+            at += click;
+        }
+        a = attackOf(v, a, at, std::max(room * 1.7f, peak / 80.0f), hopsOf(p, 40));
+        /* The end on the level's average: single hops of a room's noise stand
+         * out of it by far more than the last of a sound does. */
+        const size_t avg = hopsOf(p, 15), from = at + 1;
+        std::vector<float> mean;
+        float sum = 0;
+        for (size_t h = a; h < b; ++h) {
+            sum += v[h];
+            if (h >= a + avg) sum -= v[h - avg];
+            if (h + 1 >= a + avg) mean.push_back(sum / (float)avg);      // of the avg hops that end at h
+        }
+        const float gone = std::max(room * 2.2f, peak / 250.0f);
+        size_t n = mean.size();
+        while (n && mean[n - 1] < gone) --n;
+        if (n) b = std::min(b, std::max(from, a + avg - 1 + n + hopsOf(p, 20)));
+    }
+    t.start = (uint32_t)a * p.hop;
+    t.end = std::min(p.frames, (uint32_t)b * p.hop);
+    t.gain = 29200.0f / peak;
     return t;
+}
+
+void snapStart(Trim& t, const Peaks& fine, uint32_t from) {
+    const std::vector<uint16_t>& v = fine.level;
+    if (v.empty() || t.start < from) return;
+    const size_t first = (t.start - from) / fine.hop, near = std::min(v.size(), first + hopsOf(fine, 12));
+    if (first >= near) return;
+    /* The first moment of the attack, to a fraction of a millisecond: what is
+     * before it is a tenth of what comes in the next few. */
+    const float top = (float)*std::max_element(v.begin() + (long)first, v.begin() + (long)near), before = (float)v[first];
+    if (top < before * 3.0f) return;            // no edge here: a sound that swells
+    size_t at = first;
+    while (at < near && v[at] < std::max(top * 0.08f, before * 1.5f)) ++at;
+    const size_t lead = hopsOf(fine, 1);
+    if (at > first + lead) t.start = from + (uint32_t)(at - lead) * fine.hop;
 }
 
 } // namespace beatflow

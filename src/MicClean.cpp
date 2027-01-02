@@ -97,7 +97,7 @@ static_assert(kBins == MicRoom::kBins);
 } // namespace
 
 bool cleanMicTake(const WavFile& in, const char* path, crosspad::IFft& fft, const MicMemory& mem, MicRoom& room, MicCleaned& out,
-                  const std::function<void(int)>& progress) {
+                  const std::function<bool(int)>& progress) {
     out = MicCleaned{};
     if (!in.frames || !in.rate) return false;
     struct Work {
@@ -116,7 +116,7 @@ bool cleanMicTake(const WavFile& in, const char* path, crosspad::IFft& fft, cons
 
     auto say = [&progress, last = -1](uint64_t done, uint64_t of) mutable {
         const int p = (int)(done * 100 / of);
-        if (progress && p != last) progress(last = p);
+        return !progress || p == last || progress(last = p);
     };
     const uint32_t hops = (in.frames + kHop - 1) / kHop;
     const uint64_t work = (uint64_t)hops * 4;      // the listen is about a quarter of it
@@ -153,7 +153,7 @@ bool cleanMicTake(const WavFile& in, const char* path, crosspad::IFft& fft, cons
                 peak = std::max(peak, std::fabs(w.z[i]));
             }
             level[h] = std::sqrt(e / (out.mono ? kHop : kHop * 2));
-            say(h, work);
+            if (!say(h, work)) return false;
         }
     }
     std::vector<float> sorted(level);
@@ -288,7 +288,7 @@ bool cleanMicTake(const WavFile& in, const char* path, crosspad::IFft& fft, cons
                     pcm[i * ch + c] = (int16_t)std::lround(std::clamp(w.z[2 * i + c] * out.gain, -32768.0f, 32767.0f));
             ok = ok && std::fwrite(pcm, ch * 2u, n, file) == n;
         }
-        say(hops + (uint64_t)h * 3, work + 3);
+        ok = ok && say(hops + (uint64_t)h * 3, work + 3);
     }
     return std::fclose(file) == 0 && ok;
 }

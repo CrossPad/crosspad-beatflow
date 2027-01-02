@@ -9,6 +9,7 @@
 #include "gui_test_platform.h"
 #include "lvgl_headless.h"
 
+#include <functional>
 #include <crosspad/platform/PosixFileSystem.hpp>
 #include <crosspad/kit/KitPathUtils.hpp>
 #include <crosspad/kit/PortableKitLoader.hpp>
@@ -64,8 +65,12 @@ struct Tools : crosspad::ISampleTools {
     bool selectInput(crosspad::RecInput i) override { in = i; ++selected; return true; }
     crosspad::RecInput input() const override { return in; }
     void peaks(float& l, float& r) override { l = 0.62f; r = 0.4f; }
-    bool startRecording() override { st = {}; st.recording = true; return true; }
-    void stopRecording() override { st.recording = false; st.file = take; }
+    bool late = false, empty = false;    // the card takes its time; not a frame came in
+    int started = 0;
+    bool startRecording() override { st = {}; st.recording = true; ++started; if (took) took(); return true; }
+    std::function<void()> took;         // time passes while it starts
+    void stopRecording() override { if (!late) written(); }
+    void written() { st.recording = false; st.file = empty ? "" : take; st.frames = empty ? 0 : 1000; }
     crosspad::RecStatus recStatus() override { return st; }
     void releaseInput() override { ++released; }
     bool requestRecordings() override { return false; }
@@ -490,6 +495,7 @@ int main(int argc, char** argv) {
     CHECK(std::lround(u.st.bpm) < 95);
 
     // REC to a pad: held, it records; let go, it is there. A tap only plays.
+    g_tools.took = [&] { r.f.clock.timeUs += 1000; };
     r.tab(kTabRec);
     CHECK(g_tools.in == crosspad::RecInput::Line);
     r.press(4, 60);
@@ -507,6 +513,39 @@ int main(int argc, char** argv) {
     r.idle();
     CHECK(u.view.ownPads == 1u << 4 && u.view.padName[4] == "REC_001");
     CHECK(u.tab == kTabRec);                       // ready for the next pad
+
+    // The next pad held while the card still writes: it records once that is done. One let go before is not started.
+    g_tools.late = true;
+    s_padLogic->onPadPress(r.f.padManager, 5, 110);
+    r.run(400);
+    s_padLogic->onPadRelease(r.f.padManager, 5);
+    r.run(50);
+    CHECK(u.recIn == RecIn::Waiting);
+    s_padLogic->onPadPress(r.f.padManager, 6, 110);
+    r.run(50);
+    CHECK(u.recIn == RecIn::Waiting && u.recNext == 6);
+    int started = g_tools.started;
+    g_tools.empty = true;
+    g_tools.written();
+    r.run(50);
+    CHECK(g_tools.started == started + 1);
+    CHECK(u.recIn == RecIn::Recording && u.recPad == 6);
+    r.run(300);
+    s_padLogic->onPadRelease(r.f.padManager, 6);
+    r.run(50);
+    s_padLogic->onPadPress(r.f.padManager, 7, 110);
+    r.run(50);
+    s_padLogic->onPadRelease(r.f.padManager, 7);
+    r.run(50);
+    started = g_tools.started;
+    g_tools.written();
+    r.run(50);
+    CHECK(g_tools.started == started && u.recIn == RecIn::Off);
+    // Not a frame: said so, and the pads keep what they had.
+    CHECK(u.toast.find("nothing recorded") != std::string::npos);
+    r.idle();
+    CHECK(u.view.ownPads == 1u << 4);
+    g_tools.late = g_tools.empty = false;
 
     // The mics: their own gain, and a take cleaned beside the one recorded.
     r.key(kRecInput);
@@ -538,6 +577,27 @@ int main(int argc, char** argv) {
     CHECK(!fsys::exists(sd / "crosspad/recordings/REC_001_CLEAN.wav"));
     r.key(kRecClean);
     CHECK(u.micClean);
+    // Under the pad before it is cleaned; another sound there by then is left alone.
+    s_padLogic->onPadPress(r.f.padManager, 4, 110);
+    r.run(900);
+    s_padLogic->onPadRelease(r.f.padManager, 4);
+    r.run(100);
+    s_worker->loadPad(4, "", false, false);
+    r.idle();
+    CHECK(u.view.padName[4] == "-");
+    s_worker->loadPad(4, (sd / "crosspad/recordings/REC_001.wav").string(), true, true);
+    r.idle();
+    CHECK(u.view.padName[4] == "REC_001");
+    CHECK(s_player->sampler().padNow(kDrums, 4).playable());
+    // Two takes one after the other: the second does not wait for the first to be cleaned, and both are in the end.
+    fsys::remove(sd / "crosspad/recordings/REC_001_CLEAN.wav");
+    wav(sd / "crosspad/recordings/REC_004.wav", 440, 6.0f, 7.0f, 8);
+    s_worker->loadPad(8, (sd / "crosspad/recordings/REC_004.wav").string(), true, true);
+    r.run(30);
+    s_worker->loadPad(4, (sd / "crosspad/recordings/REC_001.wav").string(), true, true);
+    r.idle();
+    CHECK(u.view.padName[8] == "REC_004" && u.view.padName[4] == "REC_001");
+    CHECK(fsys::exists(sd / "crosspad/recordings/REC_004_CLEAN.wav") && fsys::exists(sd / "crosspad/recordings/REC_001_CLEAN.wav"));
     for (int i = 0; i < 3; ++i) r.key(kRecInput);
     CHECK(u.recSrc == crosspad::RecInput::Line);
 
@@ -683,9 +743,120 @@ int main(int argc, char** argv) {
         newSeq();                                  // B
         r.run(100);
         CHECK(u.st.current == 1);
-        r.tap(40, kContentY + 39 + 15);
+        r.tap(40, kTopH + 87 + 15);
         r.run(50);
         CHECK(u.st.current == 0);
+
+        // The song: SONG + under the bar as blocks, a block's keys, DELETE by a tile and by a pad, UNDO.
+        {
+            auto song = [&] {
+                std::string s;
+                for (int i = 0; i < u.songLen; ++i) s += std::string(i ? " " : "") + (char)('A' + u.song[i].seq) + std::to_string(u.song[i].repeats);
+                return s;
+            };
+            auto tile = [&](int s) {
+                const lv_area_t a = itemArea(seqOfCell(s));
+                r.tap((a.x1 + a.x2) / 2, kTopH + (a.y1 + a.y2) / 2);
+                r.run(60);
+            };
+            auto block = [&](int i) {
+                const lv_area_t a = blockArea(i);
+                CHECK(a.x1 >= 0);
+                r.tap((a.x1 + a.x2) / 2, kTopH + 20);
+                r.run(60);
+            };
+            const uint16_t was = u.st.undoSteps;
+            CHECK(u.songLen == 0);
+            r.key(kSeqChain);
+            CHECK(!u.st.chainOn);                  // none yet, said
+            r.shot(shots, "44_song_empty");
+            for (int s : {0, 1, 0, 2}) {
+                if (s == 2) { r.key(kSeqNew); r.run(60); CHECK(u.st.current == 2); }
+                else tile(s);
+                CHECK(u.st.current == s);
+                r.key(kSeqChainAdd);
+                r.run(60);
+            }
+            CHECK(song() == "A1 B1 A1 C1");
+            r.run(3000);
+            r.shot(shots, "45_song");
+            block(1);
+            CHECK(u.blockSel == 1 && keyCount(kTabSeq) == kBlockKeys && (u.focus == Ref{Obj::Key, kBlkTimes}));
+            r.shot(shots, "46_block");
+            r.key(kBlkTimes); r.run(60);
+            r.key(kBlkTimes); r.run(60);
+            CHECK(song() == "A1 B4 A1 C1");
+            r.key(kBlkRight); r.run(60);
+            CHECK(song() == "A1 A1 B4 C1" && u.blockSel == 2);
+            r.key(kBlkLeft); r.run(60);
+            r.key(kBlkRemove); r.run(60);
+            CHECK(song() == "A2 C1" && u.blockSel == -1 && u.seqs[1].used);
+            r.tap(183, 20); r.run(100);            // UNDO
+            CHECK(song() == "A1 B4 A1 C1");
+            block(0); block(0);                    // chosen and let go
+            CHECK(u.blockSel == -1);
+            // By the encoder: to the block, its keys, DONE and back on the block.
+            r.turnTo({Obj::Item, kBlockItem + 1});
+            encoderClick(); r.run(60);
+            CHECK(u.blockSel == 1);
+            r.turnTo({Obj::Key, kBlkDone});
+            encoderClick(); r.run(60);
+            CHECK(u.blockSel == -1 && (u.focus == Ref{Obj::Item, kBlockItem + 1}));
+            // DELETE: armed as COPY is, the one or the other; an empty place leaves it armed.
+            r.key(kSeqCopy); r.key(kSeqDelete); r.run(60);
+            CHECK(u.arm == Arm::Delete);
+            r.shot(shots, "47_delete_armed");
+            tile(6);
+            CHECK(u.arm == Arm::Delete);
+            tile(1);
+            r.run(60);
+            CHECK(u.arm == Arm::None && !u.seqs[1].used && song() == "A2 C1");
+            r.shot(shots, "48_deleted");
+            r.tap(183, 20); r.run(100);
+            CHECK(u.seqs[1].used && song() == "A1 B4 A1 C1");
+            r.key(kSeqDelete); onPowerBack(nullptr);
+            CHECK(u.arm == Arm::None);
+            r.key(kSeqDelete); r.run(60);
+            r.press(2); r.run(60);                 // C, by its pad, while it is on screen
+            CHECK(!u.seqs[2].used && song() == "A1 B4 A1" && u.st.current == 0);
+            r.tap(183, 20); r.run(100);
+            CHECK(u.seqs[2].used && u.st.current == 2);
+            // The song plays; a tile takes over from it, IN says when.
+            r.key(kSeqChain);
+            cmd(CmdType::Play);
+            r.run(3500);
+            CHECK(u.st.chainOn && blockOn() == 0 && songHead() > 0 && tileHead() > 0);
+            r.shot(shots, "49_song_plays");
+            r.run(1000);
+            block(2);
+            r.shot(shots, "50_song_plays_block");
+            r.key(kBlkDone);
+            tile(2);
+            CHECK(!u.st.chainOn && u.st.queued == 2);
+            int in = 0;
+            CHECK(nextSeq(in) == 2 && in >= 1);
+            r.run(2500);
+            r.shot(shots, "51_queued");
+            cmd(CmdType::Stop);
+            r.run(60);
+            // More blocks than fit: those last added are in sight, the encoder brings the others.
+            for (int i = 0; i < 14; ++i) cmd(CmdType::ChainAdd, i % 2 ? 1 : 0, i % 3 + 1);
+            r.run(100);
+            CHECK(u.songLen == 18 && u.songAt == 10);
+            r.turnTo({Obj::Item, kBlockItem});
+            CHECK(u.songAt == 0);
+            r.shot(shots, "52_song_long");
+            r.press(14);                           // cleared by its pad, and back
+            r.run(100);
+            CHECK(!u.songLen);
+            r.tap(183, 20); r.run(100);
+            CHECK(u.songLen == 18);
+            for (int i = 0; i < 40 && u.st.undoSteps > was; ++i) { r.tap(183, 20); r.run(40); }
+            CHECK(!u.songLen && !u.seqs[2].used && u.seqs[1].used);   // SONG + and NEW go as they came
+            if (u.st.current) tile(0);
+            CHECK(u.st.current == 0);
+            r.run(3000);
+        }
 
         // STEPS: the encoder walks, its click sets and takes out, the pad is the row.
         r.tab(kTabDrums);
@@ -2057,6 +2228,35 @@ int main(int argc, char** argv) {
         s_worker->openBeat(u.view.folder);
         r.idle();
         r.run(1200);                               // adopted as saved
+        // A deleted, which UNDO brings back sound and all, then saved and opened without it: B is the first.
+        const std::string here = u.view.folder, aside = (sd / "aside").string(), fourth = sliceFile(2, 3);
+        fsys::copy(here, aside, fsys::copy_options::recursive);
+        const auto look0 = u.view.look[2].tone;
+        r.tab(kTabSeq);
+        for (uint8_t s : {2, 0}) { r.key(kSeqDelete); r.press(s); r.run(100); CHECK(!u.seqs[s].used); }
+        r.tap(183, 20);
+        r.tap(183, 20);
+        r.run(100);
+        CHECK(u.seqs[0].used && u.seqs[2].used && u.meta.sound[2].eq[kSample][kEqLow] == -9 && u.view.look[2].tone == look0);
+        r.key(kSeqDelete);
+        r.press(0);
+        r.run(100);
+        CHECK(!u.seqs[0].used && u.st.current == 1);   // no notes left in this one, so only SAVE writes it
+        saveBeat(false);
+        r.idle();
+        s_worker->openBeat(here);
+        r.idle();
+        r.run(1200);
+        CHECK(!u.seqs[0].used && u.st.current == 1 && u.seqs[1].used && u.seqs[3].used && !beatUnsaved());
+        CHECK(u.meta.sound[2].eq[kSample][kEqLow] == -9 && u.view.look[2].tone == look0 && u.meta.sound[1].edit[3].reverse);
+        for (uint8_t s = 1; s < 4; ++s)
+            for (uint8_t p = 0; p < 16; ++p) CHECK(s_player->sampler().padNow(kSample, p, s).playable());
+        CHECK((sliceFile(2, 3) == sliceFile(2, 1)) == (fourth == sliceFile(2, 1)));
+        fsys::remove_all(here);
+        fsys::copy(aside, here, fsys::copy_options::recursive);
+        s_worker->openBeat(here);
+        r.idle();
+        r.run(1200);
     }
 
     // A beat whose notes or sample cannot be read is not opened, and says why: opened
@@ -2262,17 +2462,17 @@ int main(int argc, char** argv) {
         const int cuts = sliceCount();
         cmd(CmdType::Play);
         r.run(200);
-        openPicker(Picker::Menu);
-        u.pickSel = kSetName;
-        r.run(50);
-        r.shot(shots, "41_menu_name");
+        openPicker(Picker::Beat);
+        u.pickSel = 0;                             // RENAME
         encoderClick();
         r.run(100);
-        CHECK(!overlayOpen() && !u.st.playing);
+        CHECK(!u.st.playing);
         r.shot(shots, "42_name");
         type("Night Drive");
         const std::string now = (sd / "BEATS/NIGHT_DRIVE").string();
         CHECK(u.meta.name == "Night Drive" && u.view.folder == now && u.toast.find("renamed") == 0);
+        CHECK(u.picker == Picker::Beat && pickText(u.pickSel) == "NIGHT_DRIVE");
+        closeOverlay();
         CHECK(!fsys::exists(was) && fsys::exists(now + "/beat.json") && fsys::exists(now + "/export_01.wav") && fsys::exists(now + "/sample.wav"));
         CHECK(listed("NIGHT_DRIVE") && !listed(wasName.c_str()));
         CHECK(u.st.current == seq && events(kDrums) == notes && u.meta.level[kBass] == 71);
@@ -2310,6 +2510,57 @@ int main(int argc, char** argv) {
         crosspad_gui::powerBack();
         r.run(300);
         CHECK(!find(&lv_keyboard_class) && u.meta.name == "Night Drive" && s_ui->confirm == Confirm::None);
+        // The list says each beat's tempo; NAME renames the one chosen, and the open one stays as it is.
+        {
+            const std::string other = (sd / "BEATS/BEAT_02").string();
+            CHECK(fsys::exists(other + "/beat.json"));
+            openPicker(Picker::Beat);
+            for (int i = 1; i < pickCount(); ++i) {
+                CHECK((pickBpm(i).find(" BPM") != std::string::npos) == (pickText(i) != "BEAT_01"));   // that one's file says none
+                if (pickText(i) == "BEAT_02") u.pickSel = i;
+            }
+            CHECK(pickBpm(0) == pickBpm(1 + [&] { int k = 0; while (u.view.beats[(size_t)k].path != u.view.folder) ++k; return k; }()));
+            CHECK(pickText(u.pickSel) == "BEAT_02");
+            const uint32_t opened = u.view.openedRev;
+            r.tap(160, 220);                       // NAME
+            r.run(100);
+            lv_obj_t *field = find(&lv_textarea_class), *keys = find(&lv_keyboard_class);
+            CHECK(field && keys && std::string(lv_textarea_get_text(field)) == "BEAT 02");
+            lv_textarea_set_text(field, "Zebra");
+            lv_obj_send_event(keys, LV_EVENT_READY, nullptr);
+            r.idle();
+            r.run(100);
+            CHECK(!fsys::exists(other) && fsys::exists(sd / "BEATS/ZEBRA/beat.json") && listed("ZEBRA") && !listed("BEAT_02"));
+            CHECK(u.picker == Picker::Beat && pickText(u.pickSel) == "ZEBRA" && u.toast == "renamed: Zebra");
+            r.shot(shots, "44_list_bpm");
+            CHECK(u.view.openedRev == opened && u.view.folder == now && u.meta.name == "Night Drive");
+            r.tap(224, 220);                       // CLOSE
+            CHECK(u.picker == Picker::None);
+            // A tempo changed and saved is the one the list says.
+            cmd(CmdType::SetBpm, 0, 0, 123.0f);
+            r.run(100);
+            saveBeat(false);
+            r.idle();
+            CHECK(std::any_of(u.view.beats.begin(), u.view.beats.end(), [&](const ListEntry& e) { return e.path == now && e.bpm == 123.0f; }));
+            // A new beat still plays the pads of the one before: that one keeps its folder.
+            if (u.view.ownPads) {
+                newBeat();
+                r.idle();
+                r.run(1200);
+                openPicker(Picker::Beat);
+                askName(now);
+                r.run(100);
+                keys = find(&lv_keyboard_class);
+                lv_textarea_set_text(find(&lv_textarea_class), "Gone");
+                lv_obj_send_event(keys, LV_EVENT_READY, nullptr);
+                r.idle();
+                CHECK(fsys::exists(now + "/beat.json") && !fsys::exists(sd / "BEATS/GONE"));
+                closeOverlay();
+                s_worker->openBeat(now);
+                r.idle();
+                r.run(1200);
+            }
+        }
         // The same folder: only how it is written.
         askName();
         r.run(100);

@@ -33,6 +33,7 @@ struct ListEntry {
     std::string path;   ///< kit.json (logical), a WAV or a beat's folder (full)
     std::string name;
     bool dir = false;   ///< a folder (View::folderEntries)
+    float bpm = 0;      ///< a beat's, 0: not read
 };
 
 /// A list with one copy in memory, the worker's and the screen's: a change makes a new one.
@@ -110,9 +111,9 @@ public:
     /// @p quiet: an autosave, which only speaks when it fails.
     void save(const BeatMeta& meta, bool quiet = false);
     void openBeat(const std::string& folder);
-    /// The beat in @p folder, on the card as it is on screen, is called @p name from now on: its
-    /// folder too, so it is opened again from there. As it was when that cannot be done.
-    void renameBeat(const std::string& folder, const std::string& name);
+    /// The beat in @p folder is called @p name from now on, and its folder too. @p open: it is the one
+    /// on screen, saved as it is there, and is opened again from the new folder. As it was when that cannot be done.
+    void renameBeat(const std::string& folder, const std::string& name, bool open);
     void exportBeat(const BeatMeta& meta, uint8_t seq);
     /// MIX → FREEZE: @p track of sequence @p seq to audio; the result comes
     /// back in View::frozen (the screen hands it to the engine).
@@ -195,8 +196,11 @@ private:
     void doRechop(ChopMode mode);
     void doMoveCut(int slice, int32_t frames);
     void doSetCuts(const Slices& cuts);
-    struct PadJob { uint8_t pad; std::string path; bool take, mic; };
-    std::string cleanMic(const std::string& path);
+    struct PadJob { uint8_t pad; std::string path; bool take, mic, quiet = false; };
+    std::vector<PadJob> toClean_;            ///< takes that play as recorded until they are cleaned
+    bool doCleanPad(const PadJob& job);
+    bool asked();
+    std::string cleanMic(const std::string& path, bool quiet = false);
     std::string noteTake(const std::string& take, bool mic);
     bool doLoadPad(const PadJob& job, const std::string& name, bool keepEdit = false);
     void doEmptyPad(uint8_t pad);
@@ -212,10 +216,12 @@ private:
     bool rebuildPad(uint8_t seq, uint8_t pad);
     void cleanEdits();
     void doClearSample();
-    void listBeat(const std::string& folder);
+    void listBeat(const std::string& folder, float bpm);
+    void unlistBeat(const std::string& folder);
     void doSave(const BeatMeta& meta, bool quiet);
     bool doOpen(const std::string& folder, const char* did = "opened ");
-    void doRename(const std::string& folder, const std::string& name);
+    void doRename(const std::string& folder, const std::string& name, bool open);
+    bool plays(const std::string& folder);
     void doExport(const BeatMeta& meta, uint8_t seq);
     void doFreeze(const BeatMeta& meta, uint8_t track, uint8_t seq);
     void doRelease();
@@ -278,6 +284,7 @@ private:
     float roomGainDb_ = 0;              ///< and the gain it was heard at
     BeatMeta reqMeta_;
     bool     reqQuiet_ = false;
+    bool     reqNameOpen_ = false;
     uint8_t  reqSeq_ = 0;
     uint8_t  reqFreezeTrack_ = 0, reqFreezeSeq_ = 0;
     static constexpr int kMaxRetired = 8;
